@@ -1,0 +1,6 @@
+{
+  "name": "トークルーム - LINE風Webチャット",
+  "description": "アカウント登録・ログイン不要で、合言葉URLを共有するだけで友達とリアルタイム会話できるLINE風Webチャットアプリ。ステルス既読・画像送信・送信取消に対応。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

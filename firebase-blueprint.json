@@ -1,0 +1,595 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Accountless user profile persisted by random userId for friend invitations and cross-device transfer.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "nickname": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "statusMessage": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 100
+        },
+        "avatarUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 180000
+        },
+        "isOwner": {
+          "type": "boolean"
+        },
+        "ownerStyle": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 32
+        },
+        "ownerTitle": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 24
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["userId", "nickname", "statusMessage", "avatarUrl", "createdAt", "updatedAt"]
+    },
+    "FriendEntry": {
+      "title": "FriendEntry",
+      "description": "A saved friend entry linked to a deterministic DM room ID.",
+      "type": "object",
+      "properties": {
+        "friendId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "nickname": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "statusMessage": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 100
+        },
+        "avatarUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 180000
+        },
+        "isOwner": {
+          "type": "boolean"
+        },
+        "ownerStyle": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 32
+        },
+        "ownerTitle": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 24
+        },
+        "roomId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "addedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["friendId", "ownerId", "nickname", "statusMessage", "avatarUrl", "roomId", "addedAt"]
+    },
+    "UserRoomEntry": {
+      "title": "UserRoomEntry",
+      "description": "Per-user DM or group room index entry with room pinning state.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "roomId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "type": {
+          "type": "string",
+          "enum": ["dm", "group"]
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "memberIds": {
+          "type": "array",
+          "description": "Participant userIds (max 30)."
+        },
+        "lastMessageText": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "lastMessageAtMs": {
+          "type": "number"
+        },
+        "lastSenderId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 64
+        },
+        "isPinned": {
+          "type": "boolean"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "roomId",
+        "type",
+        "name",
+        "memberIds",
+        "lastMessageText",
+        "lastMessageAtMs",
+        "lastSenderId",
+        "isPinned",
+        "updatedAt"
+      ]
+    },
+    "ScheduledMessage": {
+      "title": "ScheduledMessage",
+      "description": "Per-user queued future message scheduled for automatic delivery.",
+      "type": "object",
+      "properties": {
+        "scheduleId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "roomId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "roomName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "ttlSeconds": {
+          "type": "number"
+        },
+        "sendAtMs": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "scheduleId",
+        "ownerId",
+        "roomId",
+        "roomName",
+        "text",
+        "ttlSeconds",
+        "sendAtMs",
+        "createdAt"
+      ]
+    },
+    "Room": {
+      "title": "ChatRoom",
+      "description": "A passphrase, DM, or group chat room with summary metadata and pinned message.",
+      "type": "object",
+      "properties": {
+        "roomId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "type": {
+          "type": "string",
+          "enum": ["passphrase", "dm", "group"]
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "memberIds": {
+          "type": "array",
+          "description": "Participant userIds (max 30)."
+        },
+        "lastMessageText": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "lastMessageAtMs": {
+          "type": "number"
+        },
+        "lastSenderId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 64
+        },
+        "pinnedMessageId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 64
+        },
+        "pinnedPreview": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "pinnedSenderName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "roomId",
+        "type",
+        "name",
+        "memberIds",
+        "lastMessageText",
+        "lastMessageAtMs",
+        "lastSenderId",
+        "pinnedMessageId",
+        "pinnedPreview",
+        "pinnedSenderName",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Message": {
+      "title": "ChatMessage",
+      "description": "A text, image, SVG sticker, or voice message with disappearing timer, quote replies, emoji reactions, and stealth-aware read receipts.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "roomId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "senderId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "senderName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "senderAvatarUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 180000
+        },
+        "senderIsOwner": {
+          "type": "boolean"
+        },
+        "senderOwnerStyle": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 32
+        },
+        "senderOwnerTitle": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 24
+        },
+        "type": {
+          "type": "string",
+          "enum": ["text", "image", "sticker", "voice"]
+        },
+        "text": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 2000
+        },
+        "imageUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 350000
+        },
+        "stickerId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 64
+        },
+        "audioUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 350000
+        },
+        "audioDurationSec": {
+          "type": "number"
+        },
+        "ttlSeconds": {
+          "type": "number"
+        },
+        "expireAtMs": {
+          "type": "number"
+        },
+        "replyTo": {
+          "type": "object",
+          "description": "Optional quoted reply target or null.",
+          "properties": {
+            "messageId": { "type": "string", "maxLength": 64 },
+            "senderName": { "type": "string", "maxLength": 40 },
+            "preview": { "type": "string", "maxLength": 120 }
+          }
+        },
+        "reactions": {
+          "type": "object",
+          "description": "Map of userId to emoji reaction string (max 30 entries)."
+        },
+        "readBy": {
+          "type": "array",
+          "description": "List of participant userIds who have read this message with stealth mode off (max 50)."
+        },
+        "editedAtMs": {
+          "type": "number",
+          "description": "Optional timestamp in ms when this text message was last edited."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "roomId",
+        "senderId",
+        "senderName",
+        "senderAvatarUrl",
+        "type",
+        "text",
+        "imageUrl",
+        "stickerId",
+        "audioUrl",
+        "audioDurationSec",
+        "ttlSeconds",
+        "expireAtMs",
+        "replyTo",
+        "reactions",
+        "readBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CallSession": {
+      "title": "CallSession",
+      "description": "WebRTC audio or video call signaling session stored under a chat room.",
+      "type": "object",
+      "properties": {
+        "callId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "roomId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "callerId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "callerName": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "calleeId": { "type": "string", "minLength": 0, "maxLength": 64 },
+        "callType": { "type": "string", "enum": ["audio", "video"] },
+        "status": { "type": "string", "enum": ["ringing", "connected", "ended", "declined"] },
+        "offerSdp": { "type": "string", "minLength": 0, "maxLength": 20000 },
+        "answerSdp": { "type": "string", "minLength": 0, "maxLength": 20000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["callId", "roomId", "callerId", "callerName", "calleeId", "callType", "status", "offerSdp", "answerSdp", "createdAt", "updatedAt"]
+    },
+    "IceCandidate": {
+      "title": "IceCandidate",
+      "description": "WebRTC ICE candidate for call signaling.",
+      "type": "object",
+      "properties": {
+        "callId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "candidate": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "sdpMid": { "type": "string", "minLength": 0, "maxLength": 64 },
+        "sdpMLineIndex": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["callId", "candidate", "sdpMid", "sdpMLineIndex", "createdAt"]
+    },
+    "TypingStatus": {
+      "title": "TypingStatus",
+      "description": "Transient typing indicator for a room participant.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "roomId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "nickname": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "isTyping": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "roomId", "nickname", "isTyping", "updatedAt"]
+    },
+    "RoomPoll": {
+      "title": "RoomPoll",
+      "description": "Real-time room poll with 2 to 6 choices and per-user votes map.",
+      "type": "object",
+      "properties": {
+        "pollId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "roomId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "creatorId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "creatorName": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "question": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "options": { "type": "array", "description": "2 to 6 poll option labels." },
+        "multiSelect": { "type": "boolean" },
+        "isAnonymous": { "type": "boolean" },
+        "isClosed": { "type": "boolean" },
+        "votes": { "type": "object", "description": "Map of userId to comma-separated option index string." },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "pollId", "roomId", "creatorId", "creatorName", "question",
+        "options", "multiSelect", "isAnonymous", "isClosed", "votes",
+        "createdAt", "updatedAt"
+      ]
+    },
+    "RoomNote": {
+      "title": "RoomNote",
+      "description": "Shared room note or interactive checklist.",
+      "type": "object",
+      "properties": {
+        "noteId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "roomId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "authorId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "authorName": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "body": { "type": "string", "minLength": 0, "maxLength": 1000 },
+        "checklist": { "type": "array", "description": "Up to 25 checklist line strings prefixed with '[ ] ' or '[x] '." },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "noteId", "roomId", "authorId", "authorName", "title", "body",
+        "checklist", "createdAt", "updatedAt"
+      ]
+    },
+    "PushSubscription": {
+      "title": "PushSubscription",
+      "description": "Web Push VAPID subscription bound to a userId for closed-app / iOS Home Screen PWA notifications.",
+      "type": "object",
+      "properties": {
+        "subId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "endpoint": { "type": "string", "minLength": 12, "maxLength": 2048 },
+        "p256dh": { "type": "string", "minLength": 16, "maxLength": 512 },
+        "auth": { "type": "string", "minLength": 8, "maxLength": 256 },
+        "platform": { "type": "string", "minLength": 0, "maxLength": 32 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["subId", "ownerId", "endpoint", "p256dh", "auth", "platform", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Public profile keyed by accountless userId."
+    },
+    "/users/{userId}/friends/{friendId}": {
+      "schema": { "$ref": "#/entities/FriendEntry" },
+      "description": "Friends saved by a user."
+    },
+    "/users/{userId}/rooms/{roomId}": {
+      "schema": { "$ref": "#/entities/UserRoomEntry" },
+      "description": "Per-user DM and group chat list entries with pin state."
+    },
+    "/users/{userId}/scheduled/{scheduleId}": {
+      "schema": { "$ref": "#/entities/ScheduledMessage" },
+      "description": "Per-user scheduled messages awaiting dispatch."
+    },
+    "/users/{userId}/pushSubscriptions/{subId}": {
+      "schema": { "$ref": "#/entities/PushSubscription" },
+      "description": "Registered Web Push endpoints for background & Apple Home Screen notifications."
+    },
+    "/rooms/{roomId}": {
+      "schema": { "$ref": "#/entities/Room" },
+      "description": "Passphrase, DM, and group chat rooms."
+    },
+    "/rooms/{roomId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/Message" },
+      "description": "Messages inside a room."
+    },
+    "/rooms/{roomId}/polls/{pollId}": {
+      "schema": { "$ref": "#/entities/RoomPoll" },
+      "description": "Real-time polls inside a room."
+    },
+    "/rooms/{roomId}/notes/{noteId}": {
+      "schema": { "$ref": "#/entities/RoomNote" },
+      "description": "Shared notes and checklists inside a room."
+    },
+    "/rooms/{roomId}/calls/{callId}": {
+      "schema": { "$ref": "#/entities/CallSession" },
+      "description": "WebRTC audio and video call signaling sessions."
+    },
+    "/rooms/{roomId}/calls/{callId}/callerCandidates/{candidateId}": {
+      "schema": { "$ref": "#/entities/IceCandidate" },
+      "description": "Caller ICE candidates."
+    },
+    "/rooms/{roomId}/calls/{callId}/calleeCandidates/{candidateId}": {
+      "schema": { "$ref": "#/entities/IceCandidate" },
+      "description": "Callee ICE candidates."
+    },
+    "/rooms/{roomId}/typing/{userId}": {
+      "schema": { "$ref": "#/entities/TypingStatus" },
+      "description": "Typing indicators inside a room."
+    }
+  }
+}

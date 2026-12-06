@@ -1,0 +1,1356 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Bookmark, Hash, MessageCircle, MessageCirclePlus, Sparkles } from 'lucide-react';
+import { BookmarksAndSearchModal } from './components/BookmarksAndSearchModal';
+import { BottomTabBar, type HomeTab } from './components/BottomTabBar';
+import { CreateGroupModal } from './components/CreateGroupModal';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { FriendsTab } from './components/FriendsTab';
+import { NicknameModal } from './components/NicknameModal';
+import { NotificationBanner, type ActiveInAppBanner } from './components/NotificationBanner';
+import { NotificationsInboxModal } from './components/NotificationsInboxModal';
+import { OfflineIndicator } from './components/OfflineIndicator';
+import { OwnerConsoleModal } from './components/OwnerConsoleModal';
+import { PassphraseRoomModal } from './components/PassphraseRoomModal';
+import { QrCodeModal } from './components/QrCodeModal';
+import { SettingsTab } from './components/SettingsTab';
+import { TalkRoomScreen } from './components/TalkRoomScreen';
+import { TalksTab } from './components/TalksTab';
+import {
+  addFriendById,
+  createGroupRoom,
+  createScheduledMessage,
+  deleteScheduledMessage,
+  ensureRoomExists,
+  fetchUserProfileById,
+  forwardMessageToRoom,
+  saveUserPushSubscription,
+  sendOwnerAnnouncement,
+  sendTextMessage,
+  subscribeToFriends,
+  subscribeToMyRooms,
+  subscribeToRoomMessages,
+  subscribeToScheduledMessages,
+  syncUserProfileToCloud,
+  toggleRoomPinned,
+} from './services/chatService';
+import {
+  AI_FRIEND_PROFILE,
+  AI_FRIEND_USER_ID,
+  appendNotificationHistoryItem,
+  buildInviteShareUrl,
+  computeTotalUnreadCount,
+  countUnreadMessagesInRoom,
+  DEFAULT_OWNER_PREFERENCES,
+  DEFAULT_OWNER_TITLE,
+  deriveDmRoomId,
+  deriveKeepMemoRoomId,
+  deriveRoomDocId,
+  getInviteUserIdFromSearch,
+  getMessagePreviewText,
+  getRoomNameFromSearch,
+  hasRoomParamInSearch,
+  isKeepMemoRoom,
+  isRoomUnread,
+  loadBookmarkedMessages,
+  loadChatPreferences,
+  loadFavoriteFriendIds,
+  loadFriendAliases,
+  loadMutedRoomIds,
+  loadNotificationHistory,
+  loadOwnerPreferences,
+  loadRoomReadMap,
+  loadStealthMode,
+  loadStoredUserProfile,
+  markAllNotificationsRead,
+  saveChatPreferences,
+  saveFriendAlias,
+  saveMultipleRoomsReadTimestamp,
+  saveNotificationHistory,
+  saveOwnerPreferences,
+  saveRoomReadTimestamp,
+  saveStealthMode,
+  saveUserProfile,
+  shouldNotifyIncomingMessage,
+  shouldTriggerInAppNotification,
+  toggleBookmarkMessage,
+  toggleFavoriteFriend,
+  toggleMutedRoom,
+  verifyOwnerPassword,
+  type AppNotificationItem,
+  type BookmarkedMessageItem,
+  type ChatMessage,
+  type ChatPreferences,
+  type ChatUserProfile,
+  type FriendEntry,
+  type OwnerPreferences,
+  type RoomSummary,
+  type ScheduledMessage,
+} from './utils/chatLogic';
+import {
+  getNotificationPermissionState,
+  showChatOsNotification,
+  subscribeDeviceToWebPush,
+  updateAppBadge,
+} from './utils/notifications';
+import { playReceiveChimeSound } from './utils/soundEffects';
+
+interface ActiveRoomState {
+  roomId: string;
+  name: string;
+  type: 'passphrase' | 'dm' | 'group';
+}
+
+function ChatAppContent() {
+  const [userProfile, setUserProfile] = useState<ChatUserProfile | null>(() => {
+    const existing = loadStoredUserProfile();
+    if (existing) return existing;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('autostart') === '1') {
+      return saveUserProfile('ゲスト');
+    }
+    return null;
+  });
+
+  const [pendingInviteId, setPendingInviteId] = useState<string | null>(() =>
+    getInviteUserIdFromSearch(window.location.search)
+  );
+  const [initialRoomParam] = useState<string | null>(() =>
+    hasRoomParamInSearch(window.location.search)
+      ? getRoomNameFromSearch(window.location.search)
+      : null
+  );
+
+  const [activeTab, setActiveTab] = useState<HomeTab>('talks');
+  const [activeRoom, setActiveRoom] = useState<ActiveRoomState | null>(() => {
+    if (hasRoomParamInSearch(window.location.search)) {
+      const name = getRoomNameFromSearch(window.location.search);
+      return {
+        roomId: deriveRoomDocId(name),
+        name,
+        type: 'passphrase',
+      };
+    }
+    return null;
+  });
+
+  const [stealthMode, setStealthMode] = useState<boolean>(() => loadStealthMode());
+  const [chatPreferences, setChatPreferences] = useState<ChatPreferences>(() =>
+    loadChatPreferences()
+  );
+  const [favoriteFriendIds, setFavoriteFriendIds] = useState<string[]>(() =>
+    loadFavoriteFriendIds()
+  );
+  const [friendAliases, setFriendAliases] = useState<Record<string, string>>(() =>
+    loadFriendAliases()
+  );
+  const [friends, setFriends] = useState<FriendEntry[]>([]);
+  const [rooms, setRooms] = useState<RoomSummary[]>([]);
+  const [scheduledMessages, setScheduledMessages] = useState<ScheduledMessage[]>([]);
+  const [roomReadMap, setRoomReadMap] = useState<Record<string, number>>(() =>
+    loadRoomReadMap()
+  );
+  const [unreadCountsByRoom, setUnreadCountsByRoom] = useState<Record<string, number>>({});
+  const [mutedRoomIds, setMutedRoomIds] = useState<string[]>(() => loadMutedRoomIds());
+  const [ownerPrefs, setOwnerPrefs] = useState<OwnerPreferences>(() => {
+    const storedPrefs = loadOwnerPreferences();
+    const storedProfile = loadStoredUserProfile();
+    if (storedProfile?.isOwner && !storedPrefs.isOwner) {
+      return saveOwnerPreferences({
+        ...storedPrefs,
+        isOwner: true,
+        ownerStyle: storedProfile.ownerStyle ?? storedPrefs.ownerStyle,
+        ownerTitle: storedProfile.ownerTitle ?? storedPrefs.ownerTitle,
+      });
+    }
+    return storedPrefs;
+  });
+  const [activeRoomMessages, setActiveRoomMessages] = useState<ChatMessage[]>([]);
+  const [isOwnerConsoleOpen, setIsOwnerConsoleOpen] = useState(false);
+
+  const [isQrModalOpen, setIsQrModalOpen] = useState(false);
+  const [isCreateGroupOpen, setIsCreateGroupOpen] = useState(false);
+  const [isCreatingGroup, setIsCreatingGroup] = useState(false);
+  const [isPassphraseModalOpen, setIsPassphraseModalOpen] = useState(false);
+  const [globalToast, setGlobalToast] = useState<string | null>(null);
+
+  const [hasWindowFocus, setHasWindowFocus] = useState<boolean>(() =>
+    typeof document !== 'undefined' && typeof document.hasFocus === 'function'
+      ? document.hasFocus()
+      : true
+  );
+  const [activeBanner, setActiveBanner] = useState<ActiveInAppBanner | null>(null);
+  const [notificationInbox, setNotificationInbox] = useState<AppNotificationItem[]>(() =>
+    userProfile ? loadNotificationHistory(userProfile.userId) : []
+  );
+  const [isInboxOpen, setIsInboxOpen] = useState(false);
+  const [bookmarkedMessages, setBookmarkedMessages] = useState<BookmarkedMessageItem[]>(() =>
+    userProfile ? loadBookmarkedMessages(userProfile.userId) : []
+  );
+  const [bookmarksModalState, setBookmarksModalState] = useState<{
+    open: boolean;
+    tab: 'bookmarks' | 'search';
+  }>({ open: false, tab: 'bookmarks' });
+
+  // iPad Safari & mobile virtual keyboard viewport height guard
+  const [viewportHeight, setViewportHeight] = useState<number | null>(null);
+  const dispatchingScheduleIdsRef = useRef<Set<string>>(new Set());
+  const prevRoomTimestampsRef = useRef<Map<string, number> | null>(null);
+  const roomsSnapshotReadyRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    const syncFocus = () => {
+      setHasWindowFocus(
+        document.visibilityState === 'visible' &&
+          (typeof document.hasFocus === 'function' ? document.hasFocus() : true)
+      );
+    };
+    window.addEventListener('focus', syncFocus);
+    window.addEventListener('blur', syncFocus);
+    document.addEventListener('visibilitychange', syncFocus);
+    return () => {
+      window.removeEventListener('focus', syncFocus);
+      window.removeEventListener('blur', syncFocus);
+      document.removeEventListener('visibilitychange', syncFocus);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!activeBanner) return;
+    const t = window.setTimeout(() => setActiveBanner(null), 5200);
+    return () => window.clearTimeout(t);
+  }, [activeBanner]);
+
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const handleResize = () => {
+      setViewportHeight(vv.height);
+    };
+    handleResize();
+    vv.addEventListener('resize', handleResize);
+    vv.addEventListener('scroll', handleResize);
+    return () => {
+      vv.removeEventListener('resize', handleResize);
+      vv.removeEventListener('scroll', handleResize);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!globalToast) return;
+    const t = window.setTimeout(() => setGlobalToast(null), 2800);
+    return () => window.clearTimeout(t);
+  }, [globalToast]);
+
+  // Sync user profile to Firestore & subscribe to friends, rooms, and scheduled messages
+  useEffect(() => {
+    if (!userProfile) return;
+    let active = true;
+
+    const syncProfileAndPush = async () => {
+      try {
+        await syncUserProfileToCloud(userProfile);
+      } catch (err) {
+        console.warn('Profile cloud sync warning:', err);
+      }
+      if (!active || getNotificationPermissionState() !== 'granted') return;
+      const sub = await subscribeDeviceToWebPush().catch(() => null);
+      if (sub && active) {
+        await saveUserPushSubscription(userProfile.userId, sub).catch(() => {});
+      }
+    };
+
+    void syncProfileAndPush();
+
+    const handleVisibilityResync = () => {
+      if (document.visibilityState === 'visible') {
+        void syncProfileAndPush();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityResync);
+
+    const unsubFriends = subscribeToFriends(
+      userProfile.userId,
+      (list) => {
+        if (active) setFriends(list);
+      },
+      (err) => console.warn('Friends sync error:', err)
+    );
+
+    const unsubRooms = subscribeToMyRooms(
+      userProfile.userId,
+      (list) => {
+        if (active) {
+          roomsSnapshotReadyRef.current = true;
+          setRooms(list);
+        }
+      },
+      (err) => console.warn('Rooms sync error:', err)
+    );
+
+    const unsubScheduled = subscribeToScheduledMessages(userProfile.userId, (list) => {
+      if (active) setScheduledMessages(list);
+    });
+
+    return () => {
+      active = false;
+      document.removeEventListener('visibilitychange', handleVisibilityResync);
+      unsubFriends();
+      unsubRooms();
+      unsubScheduled();
+    };
+  }, [userProfile]);
+
+  useEffect(() => {
+    roomsSnapshotReadyRef.current = false;
+    prevRoomTimestampsRef.current = null;
+    setUnreadCountsByRoom({});
+    if (userProfile?.userId) {
+      setNotificationInbox(loadNotificationHistory(userProfile.userId));
+      setBookmarkedMessages(loadBookmarkedMessages(userProfile.userId));
+    } else {
+      setNotificationInbox([]);
+      setBookmarkedMessages([]);
+    }
+  }, [userProfile?.userId]);
+
+  // Subscribe to exact unread message counts for rooms with unread activity
+  const unreadRoomKey = useMemo(() => {
+    if (!userProfile) return '';
+    return rooms
+      .filter(
+        (r) =>
+          !isKeepMemoRoom(r.roomId, userProfile.userId) &&
+          isRoomUnread(r, userProfile.userId, roomReadMap[r.roomId] ?? 0)
+      )
+      .slice(0, 20)
+      .map((r) => `${r.roomId}:${roomReadMap[r.roomId] ?? 0}`)
+      .join('|');
+  }, [roomReadMap, rooms, userProfile]);
+
+  useEffect(() => {
+    if (!userProfile || !unreadRoomKey) {
+      setUnreadCountsByRoom({});
+      return;
+    }
+
+    const targets = rooms
+      .filter(
+        (r) =>
+          !isKeepMemoRoom(r.roomId, userProfile.userId) &&
+          isRoomUnread(r, userProfile.userId, roomReadMap[r.roomId] ?? 0)
+      )
+      .slice(0, 20);
+
+    const activeIds = new Set(targets.map((r) => r.roomId));
+    setUnreadCountsByRoom((prev) => {
+      const next: Record<string, number> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (activeIds.has(k)) next[k] = v;
+      }
+      return next;
+    });
+
+    const unsubs = targets.map((room) => {
+      const lastReadMs = roomReadMap[room.roomId] ?? 0;
+      return subscribeToRoomMessages(
+        room.roomId,
+        (msgs) => {
+          const count = countUnreadMessagesInRoom(msgs, userProfile.userId, lastReadMs);
+          setUnreadCountsByRoom((prev) => {
+            if (prev[room.roomId] === count) return prev;
+            return { ...prev, [room.roomId]: count };
+          });
+        },
+        () => {}
+      );
+    });
+
+    return () => {
+      unsubs.forEach((u) => u());
+    };
+  }, [unreadRoomKey, userProfile?.userId]);
+
+  // Listen for Service Worker notification click deep-link messages
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+    const handleSwMessage = (event: MessageEvent) => {
+      const payload = event.data as {
+        type?: string;
+        roomId?: string;
+        roomName?: string;
+        roomType?: 'passphrase' | 'dm' | 'group';
+      } | null;
+      if (payload?.type === 'OPEN_ROOM_FROM_NOTIFICATION' && payload.roomId) {
+        setActiveTab('talks');
+        setActiveRoom({
+          roomId: payload.roomId,
+          name: payload.roomName || 'トークルーム',
+          type: payload.roomType || 'dm',
+        });
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', handleSwMessage);
+    return () => {
+      navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+    };
+  }, []);
+
+  // Trigger in-app notification banner, chime, inbox log & OS notifications for new incoming messages
+  useEffect(() => {
+    if (!userProfile || !roomsSnapshotReadyRef.current) return;
+    const prevMap = prevRoomTimestampsRef.current;
+    const nextMap = new Map<string, number>();
+    for (const room of rooms) {
+      nextMap.set(room.roomId, room.lastMessageAtMs);
+    }
+
+    if (prevMap === null) {
+      prevRoomTimestampsRef.current = nextMap;
+      return;
+    }
+
+    const permission = getNotificationPermissionState();
+    const isDocumentHidden = document.visibilityState !== 'visible';
+
+    for (const room of rooms) {
+      const previousSeenAtMs = prevMap.get(room.roomId) ?? 0;
+      const isKeepMemo = isKeepMemoRoom(room.roomId, userProfile.userId);
+      const isMuted = mutedRoomIds.includes(room.roomId);
+
+      let displayName = room.name;
+      let senderName = room.name;
+      if (room.type === 'dm') {
+        const peerId = room.memberIds.find((id) => id !== userProfile.userId) ?? '';
+        if (peerId === AI_FRIEND_USER_ID) {
+          displayName = AI_FRIEND_PROFILE.nickname;
+          senderName = AI_FRIEND_PROFILE.nickname;
+        } else {
+          const friend = friends.find((f) => f.friendId === peerId);
+          if (friend) {
+            displayName = friendAliases[friend.friendId] || friend.nickname;
+            senderName = displayName;
+          }
+        }
+      }
+
+      const bodyText = room.lastMessageText || '新しいメッセージが届きました';
+
+      if (
+        shouldTriggerInAppNotification({
+          roomId: room.roomId,
+          activeRoomId: activeRoom?.roomId ?? null,
+          lastSenderId: room.lastSenderId,
+          myUserId: userProfile.userId,
+          lastMessageAtMs: room.lastMessageAtMs,
+          previousSeenAtMs,
+          isMuted,
+          isKeepMemo,
+          activeTab,
+          hasWindowFocus,
+          isDocumentHidden,
+        })
+      ) {
+        setActiveBanner({
+          id: `${room.roomId}_${room.lastMessageAtMs}`,
+          roomId: room.roomId,
+          roomName: displayName,
+          roomType: room.type,
+          senderName,
+          body: bodyText,
+          createdAtMs: room.lastMessageAtMs,
+        });
+        setNotificationInbox(
+          appendNotificationHistoryItem(userProfile.userId, {
+            roomId: room.roomId,
+            roomName: displayName,
+            roomType: room.type,
+            senderName,
+            body: bodyText,
+            createdAtMs: room.lastMessageAtMs,
+          })
+        );
+        if (chatPreferences.soundEffectsEnabled) {
+          playReceiveChimeSound();
+        }
+      }
+
+      if (
+        shouldNotifyIncomingMessage({
+          enabled: chatPreferences.desktopNotificationsEnabled,
+          permission,
+          roomId: room.roomId,
+          activeRoomId: activeRoom?.roomId ?? null,
+          lastSenderId: room.lastSenderId,
+          myUserId: userProfile.userId,
+          lastMessageAtMs: room.lastMessageAtMs,
+          previousSeenAtMs,
+          isDocumentHidden,
+          activeTab,
+          hasWindowFocus,
+          isMuted,
+          isKeepMemo,
+        })
+      ) {
+        void showChatOsNotification({
+          title: displayName,
+          body: bodyText,
+          tag: `room_${room.roomId}`,
+          roomId: room.roomId,
+          roomName: displayName,
+          roomType: room.type,
+        });
+      }
+    }
+
+    prevRoomTimestampsRef.current = nextMap;
+  }, [
+    activeRoom?.roomId,
+    activeTab,
+    chatPreferences.desktopNotificationsEnabled,
+    chatPreferences.soundEffectsEnabled,
+    friendAliases,
+    friends,
+    hasWindowFocus,
+    mutedRoomIds,
+    rooms,
+    userProfile,
+  ]);
+
+  const dispatchScheduledItem = useCallback(
+    async (item: ScheduledMessage) => {
+      if (!userProfile || dispatchingScheduleIdsRef.current.has(item.id)) return;
+      dispatchingScheduleIdsRef.current.add(item.id);
+      try {
+        await deleteScheduledMessage(userProfile.userId, item.id);
+        await sendTextMessage({
+          roomDocId: item.roomId,
+          roomName: item.roomName,
+          senderProfile: userProfile,
+          text: item.text,
+          ttlSeconds: item.ttlSeconds,
+        });
+        setGlobalToast(`予約メッセージを「${item.roomName}」に送信しました`);
+      } catch (err) {
+        console.warn('Scheduled dispatch failed:', err);
+      } finally {
+        dispatchingScheduleIdsRef.current.delete(item.id);
+      }
+    },
+    [userProfile]
+  );
+
+  // Global background scheduler interval across all rooms
+  useEffect(() => {
+    if (!userProfile || scheduledMessages.length === 0) return;
+    const checkDue = () => {
+      const now = Date.now();
+      scheduledMessages.forEach((item) => {
+        if (item.sendAtMs <= now) {
+          void dispatchScheduledItem(item);
+        }
+      });
+    };
+    checkDue();
+    const timer = window.setInterval(checkDue, 2000);
+    return () => window.clearInterval(timer);
+  }, [dispatchScheduledItem, scheduledMessages, userProfile]);
+
+  // Handle ?add=<userId> invite URL automatically once user is ready
+  useEffect(() => {
+    if (!userProfile || !pendingInviteId) return;
+    const inviteId = pendingInviteId;
+    setPendingInviteId(null);
+
+    const url = new URL(window.location.href);
+    url.searchParams.delete('add');
+    window.history.replaceState({}, '', url.toString());
+
+    if (inviteId === userProfile.userId) {
+      setActiveTab('friends');
+      return;
+    }
+
+    void addFriendById(userProfile, inviteId)
+      .then((friend) => {
+        setActiveRoom({
+          roomId: friend.roomId,
+          name: friend.nickname,
+          type: 'dm',
+        });
+        setGlobalToast(`${friend.nickname} さんを友達に追加しました`);
+      })
+      .catch((err) => {
+        setActiveTab('friends');
+        setGlobalToast(err instanceof Error ? err.message : '友達追加に失敗しました');
+      });
+  }, [pendingInviteId, userProfile]);
+
+  const handleOnboardingComplete = async (nickname: string) => {
+    const profile = saveUserProfile(nickname);
+    await syncUserProfileToCloud(profile);
+    setUserProfile(profile);
+  };
+
+  const handleCreateNewAccount = async (nickname: string) => {
+    const resetOwner = saveOwnerPreferences({
+      ...DEFAULT_OWNER_PREFERENCES,
+      showInlineUserIds: ownerPrefs.showInlineUserIds,
+    });
+    setOwnerPrefs(resetOwner);
+    setIsOwnerConsoleOpen(false);
+    const profile = saveUserProfile(nickname);
+    await syncUserProfileToCloud(profile);
+    setActiveRoom(null);
+    setActiveRoomMessages([]);
+    setActiveTab('talks');
+    setUserProfile(profile);
+    setGlobalToast(`新しいアカウント「${profile.nickname}」を作成しました`);
+  };
+
+  const handleRestoreAccount = async (transferId: string) => {
+    const cleanId = transferId.trim();
+    const cloudProfile = await fetchUserProfileById(cleanId);
+    if (!cloudProfile) {
+      throw new Error('指定されたアカウントIDが見つかりません');
+    }
+    const nextOwnerPrefs = saveOwnerPreferences({
+      ...ownerPrefs,
+      isOwner: Boolean(cloudProfile.isOwner),
+      ownerStyle: cloudProfile.ownerStyle ?? ownerPrefs.ownerStyle,
+      ownerTitle: cloudProfile.ownerTitle || ownerPrefs.ownerTitle || DEFAULT_OWNER_TITLE,
+    });
+    setOwnerPrefs(nextOwnerPrefs);
+    if (!nextOwnerPrefs.isOwner) {
+      setIsOwnerConsoleOpen(false);
+    }
+    const saved = saveUserProfile(cloudProfile.nickname, {
+      userId: cloudProfile.userId,
+      statusMessage: cloudProfile.statusMessage,
+      avatarUrl: cloudProfile.avatarUrl,
+      isOwner: nextOwnerPrefs.isOwner,
+      ownerStyle: nextOwnerPrefs.ownerStyle,
+      ownerTitle: nextOwnerPrefs.ownerTitle,
+    });
+    setActiveRoom(null);
+    setActiveRoomMessages([]);
+    setUserProfile(saved);
+    setGlobalToast(`「${saved.nickname}」にログインしました`);
+  };
+
+  const handleUpdateProfile = async (next: ChatUserProfile) => {
+    const saved = saveUserProfile(next.nickname, {
+      userId: next.userId,
+      statusMessage: next.statusMessage,
+      avatarUrl: next.avatarUrl,
+      isOwner: ownerPrefs.isOwner,
+      ownerStyle: ownerPrefs.ownerStyle,
+      ownerTitle: ownerPrefs.ownerTitle,
+    });
+    await syncUserProfileToCloud(saved);
+    setUserProfile(saved);
+  };
+
+  const handleUnlockOwner = async (password: string): Promise<boolean> => {
+    if (!userProfile) return false;
+    if (!verifyOwnerPassword(password)) {
+      return false;
+    }
+    const nextOwnerPrefs = saveOwnerPreferences({
+      ...ownerPrefs,
+      isOwner: true,
+      unlockedAtMs: Date.now(),
+    });
+    setOwnerPrefs(nextOwnerPrefs);
+    const updatedProfile = saveUserProfile(userProfile.nickname, {
+      userId: userProfile.userId,
+      statusMessage: userProfile.statusMessage,
+      avatarUrl: userProfile.avatarUrl,
+      isOwner: true,
+      ownerStyle: nextOwnerPrefs.ownerStyle,
+      ownerTitle: nextOwnerPrefs.ownerTitle,
+    });
+    await syncUserProfileToCloud(updatedProfile);
+    setUserProfile(updatedProfile);
+    setGlobalToast('オーナーモードを認証・有効化しました');
+    return true;
+  };
+
+  const handleRevokeOwner = async () => {
+    if (!userProfile) return;
+    const nextOwnerPrefs = saveOwnerPreferences({
+      ...ownerPrefs,
+      isOwner: false,
+    });
+    setOwnerPrefs(nextOwnerPrefs);
+    setIsOwnerConsoleOpen(false);
+    const updatedProfile = saveUserProfile(userProfile.nickname, {
+      userId: userProfile.userId,
+      statusMessage: userProfile.statusMessage,
+      avatarUrl: userProfile.avatarUrl,
+      isOwner: false,
+      ownerStyle: nextOwnerPrefs.ownerStyle,
+      ownerTitle: nextOwnerPrefs.ownerTitle,
+    });
+    await syncUserProfileToCloud(updatedProfile);
+    setUserProfile(updatedProfile);
+    setGlobalToast('オーナーモードを解除しました');
+  };
+
+  const handleUpdateOwnerPrefs = async (next: OwnerPreferences) => {
+    const savedPrefs = saveOwnerPreferences(next);
+    setOwnerPrefs(savedPrefs);
+    if (!userProfile) return;
+    const updatedProfile = saveUserProfile(userProfile.nickname, {
+      userId: userProfile.userId,
+      statusMessage: userProfile.statusMessage,
+      avatarUrl: userProfile.avatarUrl,
+      isOwner: savedPrefs.isOwner,
+      ownerStyle: savedPrefs.ownerStyle,
+      ownerTitle: savedPrefs.ownerTitle,
+    });
+    await syncUserProfileToCloud(updatedProfile);
+    setUserProfile(updatedProfile);
+  };
+
+  const handleOpenDirectDmByUserId = async (targetId: string, nicknameHint?: string) => {
+    if (!userProfile) return;
+    const cleanId = targetId.trim();
+    if (!cleanId || cleanId === userProfile.userId) return;
+    const fetched = await fetchUserProfileById(cleanId).catch(() => null);
+    const friend = friends.find((f) => f.friendId === cleanId);
+    const resolvedName =
+      friendAliases[cleanId] ||
+      friend?.nickname ||
+      fetched?.nickname ||
+      nicknameHint ||
+      cleanId;
+    const dmRoomId = friend?.roomId || deriveDmRoomId(userProfile.userId, cleanId);
+    await ensureRoomExists(dmRoomId, resolvedName, 'dm', [userProfile.userId, cleanId]);
+    setActiveTab('talks');
+    setActiveRoom({
+      roomId: dmRoomId,
+      name: resolvedName,
+      type: 'dm',
+    });
+  };
+
+  const handleToggleStealth = useCallback(() => {
+    setStealthMode((prev) => {
+      const next = !prev;
+      saveStealthMode(next);
+      return next;
+    });
+  }, []);
+
+  const handleToggleMuteRoom = useCallback((targetRoomId: string) => {
+    const nextMuted = toggleMutedRoom(targetRoomId);
+    setMutedRoomIds(nextMuted);
+    const isNowMuted = nextMuted.includes(targetRoomId);
+    setGlobalToast(
+      isNowMuted ? 'このトークの通知を消音にしました' : 'このトークの消音を解除しました'
+    );
+  }, []);
+
+  const handleUpdatePreferences = useCallback((next: ChatPreferences) => {
+    setChatPreferences(saveChatPreferences(next));
+  }, []);
+
+  const handleToggleFavoriteFriend = useCallback((friendId: string) => {
+    const next = toggleFavoriteFriend(friendId);
+    setFavoriteFriendIds(next);
+    const added = next.includes(friendId);
+    setGlobalToast(added ? 'お気に入りに追加しました' : 'お気に入りから解除しました');
+  }, []);
+
+  const handleSaveFriendAlias = useCallback((friendId: string, alias: string) => {
+    const next = saveFriendAlias(friendId, alias);
+    setFriendAliases(next);
+    setGlobalToast(alias.trim() ? '表示名を変更しました' : '表示名を元に戻しました');
+  }, []);
+
+  const handleOpenKeepMemo = async () => {
+    if (!userProfile) return;
+    const keepRoomId = deriveKeepMemoRoomId(userProfile.userId);
+    await ensureRoomExists(keepRoomId, 'Keepメモ', 'dm', [userProfile.userId]);
+    setActiveRoom({
+      roomId: keepRoomId,
+      name: 'Keepメモ',
+      type: 'dm',
+    });
+  };
+
+  const handleOpenAiFriend = async () => {
+    if (!userProfile) return;
+    const aiRoomId = deriveDmRoomId(userProfile.userId, AI_FRIEND_USER_ID);
+    await ensureRoomExists(aiRoomId, AI_FRIEND_PROFILE.nickname, 'dm', [
+      userProfile.userId,
+      AI_FRIEND_USER_ID,
+    ]);
+    setActiveRoom({
+      roomId: aiRoomId,
+      name: AI_FRIEND_PROFILE.nickname,
+      type: 'dm',
+    });
+  };
+
+  const handleMarkRoomRead = useCallback((roomId: string, lastMessageAtMs: number) => {
+    const updated = saveRoomReadTimestamp(roomId, Math.max(Date.now(), lastMessageAtMs));
+    setRoomReadMap(updated);
+  }, []);
+
+  const handleMarkAllRead = useCallback(() => {
+    if (!userProfile) return;
+    const now = Date.now();
+    const entries = rooms.map((r) => ({
+      roomId: r.roomId,
+      ms: Math.max(now, r.lastMessageAtMs),
+    }));
+    const updated = saveMultipleRoomsReadTimestamp(entries);
+    setRoomReadMap(updated);
+    setUnreadCountsByRoom({});
+    setGlobalToast('すべてのトークを既読にしました');
+  }, [rooms, userProfile]);
+
+  const handleSaveToKeepMemo = async (sourceMessage: ChatMessage) => {
+    if (!userProfile) return;
+    const keepRoomId = deriveKeepMemoRoomId(userProfile.userId);
+    try {
+      await forwardMessageToRoom({
+        targetRoomId: keepRoomId,
+        targetRoomName: 'Keepメモ',
+        targetRoomType: 'dm',
+        targetMemberIds: [userProfile.userId],
+        senderProfile: userProfile,
+        sourceMessage,
+      });
+      setGlobalToast('Keepメモに保存しました');
+    } catch {
+      setGlobalToast('Keepメモへの保存に失敗しました');
+    }
+  };
+
+  const handleOpenFriendDm = async (friend: FriendEntry) => {
+    if (!userProfile) return;
+    const dmRoomId = friend.roomId || deriveDmRoomId(userProfile.userId, friend.friendId);
+    await ensureRoomExists(dmRoomId, friend.nickname, 'dm', [
+      userProfile.userId,
+      friend.friendId,
+    ]);
+    setActiveRoom({
+      roomId: dmRoomId,
+      name: friendAliases[friend.friendId] || friend.nickname,
+      type: 'dm',
+    });
+  };
+
+  const handleTogglePinRoom = async (room: RoomSummary) => {
+    if (!userProfile) return;
+    try {
+      await toggleRoomPinned(userProfile.userId, room.roomId, !room.isPinned);
+      setGlobalToast(
+        !room.isPinned
+          ? `「${room.name}」を上部に固定しました`
+          : `「${room.name}」の固定を解除しました`
+      );
+    } catch {
+      setGlobalToast('ピン留めの切り替えに失敗しました');
+    }
+  };
+
+  const handleCreateGroup = async (groupName: string, friendIds: string[]) => {
+    if (!userProfile) return;
+    setIsCreatingGroup(true);
+    try {
+      const room = await createGroupRoom(userProfile.userId, groupName, friendIds);
+      setIsCreateGroupOpen(false);
+      setActiveRoom({
+        roomId: room.roomId,
+        name: room.name,
+        type: 'group',
+      });
+    } finally {
+      setIsCreatingGroup(false);
+    }
+  };
+
+  const handleJoinPassphraseRoom = (passphrase: string) => {
+    const roomId = deriveRoomDocId(passphrase);
+    const url = new URL(window.location.href);
+    url.searchParams.set('room', passphrase);
+    window.history.replaceState({}, '', url.toString());
+    setIsPassphraseModalOpen(false);
+    setActiveRoom({
+      roomId,
+      name: passphrase,
+      type: 'passphrase',
+    });
+  };
+
+  const handleBackFromRoom = () => {
+    const url = new URL(window.location.href);
+    if (url.searchParams.has('room')) {
+      url.searchParams.delete('room');
+      window.history.replaceState({}, '', url.toString());
+    }
+    setActiveRoom(null);
+    setActiveRoomMessages([]);
+  };
+
+  const handleToggleBookmarkMessage = (
+    msg: ChatMessage,
+    roomName: string,
+    roomType: 'passphrase' | 'dm' | 'group'
+  ) => {
+    if (!userProfile) return;
+    const wasBookmarked = bookmarkedMessages.some((b) => b.messageId === msg.id);
+    const updated = toggleBookmarkMessage(userProfile.userId, {
+      messageId: msg.id,
+      roomId: msg.roomId,
+      roomName,
+      roomType,
+      senderName: msg.senderName,
+      preview: getMessagePreviewText(msg),
+      createdAtMs: msg.createdAtMs,
+    });
+    setBookmarkedMessages(updated);
+    setGlobalToast(
+      wasBookmarked ? 'ブックマークから外しました' : 'メッセージをブックマークしました'
+    );
+  };
+
+  const handleTriggerTestInAppBanner = () => {
+    if (!userProfile) return;
+    const now = Date.now();
+    const targetRoom =
+      rooms[0] ??
+      ({
+        roomId: deriveDmRoomId(userProfile.userId, AI_FRIEND_USER_ID),
+        name: AI_FRIEND_PROFILE.nickname,
+        type: 'dm',
+      } as const);
+
+    const banner: ActiveInAppBanner = {
+      id: `test_${now}`,
+      roomId: targetRoom.roomId,
+      roomName: targetRoom.name,
+      roomType: targetRoom.type,
+      senderName: targetRoom.name,
+      body: 'テスト通知が届きました！通知バナーと受信ボックスが正常に動作しています。',
+      createdAtMs: now,
+    };
+    setActiveBanner(banner);
+    setNotificationInbox(
+      appendNotificationHistoryItem(userProfile.userId, {
+        roomId: banner.roomId,
+        roomName: banner.roomName,
+        roomType: banner.roomType,
+        senderName: banner.senderName,
+        body: banner.body,
+        createdAtMs: now,
+      })
+    );
+    if (chatPreferences.soundEffectsEnabled) {
+      playReceiveChimeSound();
+    }
+  };
+
+  const handleRoomRenamed = (targetRoomId: string, newName: string) => {
+    setActiveRoom((prev) =>
+      prev && prev.roomId === targetRoomId ? { ...prev, name: newName } : prev
+    );
+  };
+
+  const unreadTalkCount = useMemo(() => {
+    if (!userProfile) return 0;
+    return computeTotalUnreadCount(rooms, userProfile.userId, roomReadMap, unreadCountsByRoom);
+  }, [roomReadMap, rooms, unreadCountsByRoom, userProfile]);
+
+  useEffect(() => {
+    void updateAppBadge(unreadTalkCount);
+  }, [unreadTalkCount]);
+
+  if (!userProfile) {
+    return (
+      <NicknameModal
+        initialRoomName={initialRoomParam ?? undefined}
+        inviteUserId={pendingInviteId}
+        onComplete={handleOnboardingComplete}
+        onRestoreById={handleRestoreAccount}
+      />
+    );
+  }
+
+  const inviteUrl = buildInviteShareUrl(
+    window.location.origin,
+    window.location.pathname,
+    userProfile.userId
+  );
+
+  // Mobile/iPad Safari keyboard-safe height on narrow screens
+  const mobileHeightStyle =
+    viewportHeight && window.innerWidth < 768
+      ? { height: `${viewportHeight}px` }
+      : undefined;
+
+  return (
+    <div
+      style={mobileHeightStyle}
+      className="relative h-dvh w-full bg-[#E3EAF4] overflow-hidden flex"
+    >
+      {globalToast && (
+        <div
+          className={`pointer-events-none fixed bottom-20 left-0 right-0 z-50 flex justify-center px-4 ${
+            activeRoom ? 'md:left-[340px] lg:left-[360px]' : ''
+          }`}
+        >
+          <div
+            role="status"
+            className="px-4 py-2 rounded-xl text-xs font-medium shadow-lg bg-slate-900/95 text-white max-w-[90%] text-center"
+          >
+            {globalToast}
+          </div>
+        </div>
+      )}
+
+      {/* Left Pane: Sidebar (Always visible on md+, hidden on mobile when a room is open) */}
+      <aside
+        aria-label="ホームナビゲーションと一覧"
+        className={`w-full md:w-[340px] lg:w-[360px] md:border-r md:border-slate-200 bg-white flex-col shrink-0 h-full overflow-hidden ${
+          activeRoom ? 'hidden md:flex' : 'flex'
+        }`}
+      >
+        {activeTab === 'talks' && (
+          <TalksTab
+            profile={userProfile}
+            friends={friends}
+            friendAliases={friendAliases}
+            rooms={rooms}
+            roomReadMap={roomReadMap}
+            unreadCountsByRoom={unreadCountsByRoom}
+            mutedRoomIds={mutedRoomIds}
+            activeRoomId={activeRoom?.roomId ?? null}
+            viewerIsOwner={ownerPrefs.isOwner}
+            showInlineUserIds={ownerPrefs.showInlineUserIds}
+            onOpenOwnerConsole={() => setIsOwnerConsoleOpen(true)}
+            onOpenRoom={(room) =>
+              setActiveRoom({
+                roomId: room.roomId,
+                name: room.name,
+                type: room.type,
+              })
+            }
+            onOpenKeepMemo={() => void handleOpenKeepMemo()}
+            onOpenAiFriend={() => void handleOpenAiFriend()}
+            onMarkRoomRead={handleMarkRoomRead}
+            onMarkAllRead={handleMarkAllRead}
+            onToggleMuteRoom={handleToggleMuteRoom}
+            onTogglePinRoom={(room) => void handleTogglePinRoom(room)}
+            onOpenCreateGroup={() => setIsCreateGroupOpen(true)}
+            onOpenPassphraseModal={() => setIsPassphraseModalOpen(true)}
+            onGoToFriends={() => setActiveTab('friends')}
+            inboxUnreadCount={notificationInbox.filter((n) => !n.read).length}
+            bookmarkCount={bookmarkedMessages.length}
+            onOpenNotificationsInbox={() => setIsInboxOpen(true)}
+            onOpenBookmarksModal={(tab = 'bookmarks') =>
+              setBookmarksModalState({ open: true, tab })
+            }
+          />
+        )}
+
+        {activeTab === 'friends' && (
+          <FriendsTab
+            profile={userProfile}
+            friends={friends}
+            favoriteFriendIds={favoriteFriendIds}
+            friendAliases={friendAliases}
+            viewerIsOwner={ownerPrefs.isOwner}
+            showInlineUserIds={ownerPrefs.showInlineUserIds}
+            onOpenOwnerConsole={() => setIsOwnerConsoleOpen(true)}
+            onAddFriend={async (targetId) => {
+              const friend = await addFriendById(userProfile, targetId);
+              setGlobalToast(`${friend.nickname} さんを追加しました`);
+            }}
+            onOpenFriendDm={(friend) => void handleOpenFriendDm(friend)}
+            onToggleFavoriteFriend={handleToggleFavoriteFriend}
+            onSaveFriendAlias={handleSaveFriendAlias}
+            onOpenKeepMemo={() => void handleOpenKeepMemo()}
+            onOpenQrModal={() => setIsQrModalOpen(true)}
+          />
+        )}
+
+        {activeTab === 'settings' && (
+          <SettingsTab
+            key={userProfile.userId}
+            profile={userProfile}
+            stealthMode={stealthMode}
+            preferences={chatPreferences}
+            ownerPrefs={ownerPrefs}
+            unreadTalkCount={unreadTalkCount}
+            onUpdateProfile={handleUpdateProfile}
+            onRestoreAccount={handleRestoreAccount}
+            onCreateNewAccount={handleCreateNewAccount}
+            onToggleStealth={handleToggleStealth}
+            onUpdatePreferences={handleUpdatePreferences}
+            onUnlockOwner={handleUnlockOwner}
+            onRevokeOwner={handleRevokeOwner}
+            onUpdateOwnerPrefs={handleUpdateOwnerPrefs}
+            onOpenOwnerConsole={() => setIsOwnerConsoleOpen(true)}
+            onTriggerTestInAppBanner={handleTriggerTestInAppBanner}
+          />
+        )}
+
+        <BottomTabBar
+          activeTab={activeTab}
+          unreadTalkCount={unreadTalkCount}
+          friendCount={friends.length}
+          onSelectTab={setActiveTab}
+        />
+      </aside>
+
+      {/* Right Pane: Full-Width Talk Screen or Desktop Empty State */}
+      <section
+        aria-label="トーク表示エリア"
+        className={`flex-1 min-w-0 h-full flex-col overflow-hidden bg-[#7494C0] ${
+          activeRoom ? 'flex' : 'hidden md:flex'
+        }`}
+      >
+        {activeRoom ? (
+          <TalkRoomScreen
+            key={activeRoom.roomId}
+            profile={userProfile}
+            roomId={activeRoom.roomId}
+            roomName={activeRoom.name}
+            roomType={activeRoom.type}
+            stealthMode={stealthMode}
+            preferences={chatPreferences}
+            scheduledMessages={scheduledMessages}
+            rooms={rooms}
+            friends={friends}
+            friendAliases={friendAliases}
+            mutedRoomIds={mutedRoomIds}
+            bookmarkedMessages={bookmarkedMessages}
+            viewerIsOwner={ownerPrefs.isOwner}
+            showInlineUserIds={ownerPrefs.showInlineUserIds}
+            onOpenOwnerConsole={() => setIsOwnerConsoleOpen(true)}
+            onMessagesChange={setActiveRoomMessages}
+            onToggleBookmark={handleToggleBookmarkMessage}
+            onRoomRenamed={handleRoomRenamed}
+            onDirectDmUser={(uid, hint) => void handleOpenDirectDmByUserId(uid, hint)}
+            onToggleStealth={handleToggleStealth}
+            onToggleMuteRoom={handleToggleMuteRoom}
+            onUpdatePreferences={handleUpdatePreferences}
+            onSaveToKeepMemo={handleSaveToKeepMemo}
+            onBack={handleBackFromRoom}
+            onRoomReadUpdated={setRoomReadMap}
+            onScheduleMessage={async (rId, rName, text, ttlSeconds, sendAtMs) => {
+              await createScheduledMessage({
+                ownerId: userProfile.userId,
+                roomId: rId,
+                roomName: rName,
+                text,
+                ttlSeconds,
+                sendAtMs,
+              });
+            }}
+            onSendScheduledNow={dispatchScheduledItem}
+            onCancelScheduled={async (id) => {
+              await deleteScheduledMessage(userProfile.userId, id);
+              setGlobalToast('予約送信を取り消しました');
+            }}
+          />
+        ) : (
+          <div className="h-full w-full flex flex-col items-center justify-center p-8 text-center bg-[#7494C0]">
+            <div className="max-w-md w-full rounded-3xl bg-[#5C7CA9]/75 border border-white/15 px-8 py-10 text-white shadow-xl space-y-4">
+              <div className="w-16 h-16 rounded-2xl bg-[#06C755] text-white flex items-center justify-center mx-auto shadow-md">
+                <MessageCircle className="w-8 h-8" aria-hidden="true" />
+              </div>
+              <h2 className="text-xl font-bold tracking-tight">
+                トークを選択して会話を始めよう
+              </h2>
+              <p className="text-sm text-white/85 leading-relaxed">
+                左側のトーク一覧や友達リストから相手を選ぶか、新しい合言葉ルーム・グループを作成してください。
+              </p>
+              <div className="pt-2 flex flex-wrap items-center justify-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => void handleOpenAiFriend()}
+                  className="min-h-[42px] px-4 rounded-xl bg-gradient-to-r from-[#06C755] to-[#0284C7] hover:opacity-95 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-opacity shadow-sm"
+                >
+                  <Sparkles className="w-4 h-4" aria-hidden="true" />
+                  <span>AIフレンドと話す</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleOpenKeepMemo()}
+                  className="min-h-[42px] px-4 rounded-xl bg-white/15 hover:bg-white/25 border border-white/25 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  <Bookmark className="w-4 h-4 text-[#8DE055]" aria-hidden="true" />
+                  <span>Keepメモ</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsPassphraseModalOpen(true)}
+                  className="min-h-[42px] px-4 rounded-xl bg-white text-slate-900 hover:bg-slate-100 text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  <Hash className="w-4 h-4 text-[#52709E]" aria-hidden="true" />
+                  <span>合言葉ルームに入る</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsCreateGroupOpen(true)}
+                  className="min-h-[42px] px-4 rounded-xl bg-[#06C755] hover:bg-[#05b34c] text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors"
+                >
+                  <MessageCirclePlus className="w-4 h-4" aria-hidden="true" />
+                  <span>グループ作成</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </section>
+
+      <QrCodeModal
+        isOpen={isQrModalOpen}
+        inviteUrl={inviteUrl}
+        userId={userProfile.userId}
+        nickname={userProfile.nickname}
+        onClose={() => setIsQrModalOpen(false)}
+      />
+
+      <CreateGroupModal
+        isOpen={isCreateGroupOpen}
+        friends={friends}
+        isSubmitting={isCreatingGroup}
+        onCreateGroup={handleCreateGroup}
+        onClose={() => setIsCreateGroupOpen(false)}
+      />
+
+      <PassphraseRoomModal
+        isOpen={isPassphraseModalOpen}
+        onJoinRoom={handleJoinPassphraseRoom}
+        onClose={() => setIsPassphraseModalOpen(false)}
+      />
+
+      {ownerPrefs.isOwner && (
+        <OwnerConsoleModal
+          isOpen={isOwnerConsoleOpen}
+          profile={userProfile}
+          ownerPrefs={ownerPrefs}
+          friends={friends}
+          rooms={rooms}
+          activeRoom={activeRoom}
+          activeRoomMessages={activeRoomMessages}
+          onClose={() => setIsOwnerConsoleOpen(false)}
+          onUpdateOwnerPrefs={handleUpdateOwnerPrefs}
+          onOpenDirectDm={handleOpenDirectDmByUserId}
+          onAddFriend={async (targetId) => {
+            const friend = await addFriendById(userProfile, targetId);
+            setGlobalToast(`${friend.nickname} さんを友達に追加しました`);
+          }}
+          onJoinPassphraseRoom={handleJoinPassphraseRoom}
+          onOpenExistingRoom={(room) =>
+            setActiveRoom({
+              roomId: room.roomId,
+              name: room.name,
+              type: room.type,
+            })
+          }
+          onSendAnnouncement={async (text, pinAnnouncement) => {
+            if (!activeRoom) return;
+            await sendOwnerAnnouncement({
+              roomDocId: activeRoom.roomId,
+              roomName: activeRoom.name,
+              senderProfile: userProfile,
+              text,
+              pinAnnouncement,
+            });
+          }}
+        />
+      )}
+
+      <NotificationBanner
+        banner={activeBanner}
+        onOpenRoom={(b) => {
+          setActiveBanner(null);
+          setActiveTab('talks');
+          setActiveRoom({
+            roomId: b.roomId,
+            name: b.roomName,
+            type: b.roomType,
+          });
+        }}
+        onDismiss={() => setActiveBanner(null)}
+      />
+
+      <NotificationsInboxModal
+        isOpen={isInboxOpen}
+        items={notificationInbox}
+        onClose={() => setIsInboxOpen(false)}
+        onSelectNotification={(item) => {
+          const next = notificationInbox.map((n) =>
+            n.id === item.id ? { ...n, read: true } : n
+          );
+          setNotificationInbox(saveNotificationHistory(userProfile.userId, next));
+          setIsInboxOpen(false);
+          setActiveTab('talks');
+          setActiveRoom({
+            roomId: item.roomId,
+            name: item.roomName,
+            type: item.roomType,
+          });
+        }}
+        onMarkAllRead={() => {
+          setNotificationInbox(markAllNotificationsRead(userProfile.userId));
+          setGlobalToast('通知履歴をすべて既読にしました');
+        }}
+        onClearAll={() => {
+          setNotificationInbox(saveNotificationHistory(userProfile.userId, []));
+          setGlobalToast('通知履歴をクリアしました');
+        }}
+        onOpenNotificationSettings={() => {
+          setIsInboxOpen(false);
+          setActiveTab('settings');
+        }}
+      />
+
+      <BookmarksAndSearchModal
+        isOpen={bookmarksModalState.open}
+        initialTab={bookmarksModalState.tab}
+        bookmarks={bookmarkedMessages}
+        rooms={rooms}
+        friends={friends}
+        friendAliases={friendAliases}
+        myUserId={userProfile.userId}
+        onClose={() => setBookmarksModalState((prev) => ({ ...prev, open: false }))}
+        onOpenRoomById={(rId, rName, rType) => {
+          setBookmarksModalState((prev) => ({ ...prev, open: false }));
+          setActiveTab('talks');
+          setActiveRoom({ roomId: rId, name: rName, type: rType });
+        }}
+        onRemoveBookmark={(item) => {
+          const updated = toggleBookmarkMessage(userProfile.userId, {
+            messageId: item.messageId,
+            roomId: item.roomId,
+            roomName: item.roomName,
+            roomType: item.roomType,
+            senderName: item.senderName,
+            preview: item.preview,
+            createdAtMs: item.createdAtMs,
+          });
+          setBookmarkedMessages(updated);
+          setGlobalToast('ブックマークを解除しました');
+        }}
+      />
+
+      <OfflineIndicator />
+    </div>
+  );
+}
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <ChatAppContent />
+    </ErrorBoundary>
+  );
+}

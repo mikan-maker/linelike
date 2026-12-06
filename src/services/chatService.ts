@@ -1,0 +1,2098 @@
+import {
+  arrayUnion,
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  setDoc,
+  Timestamp,
+  updateDoc,
+  where,
+  type Unsubscribe,
+} from 'firebase/firestore';
+import { deleteObject, getDownloadURL, ref, uploadBytes } from 'firebase/storage';
+import { db, handleFirestoreError, OperationType, storage } from '../firebase';
+import {
+  AI_FRIEND_USER_ID,
+  DEFAULT_OWNER_STYLE,
+  DEFAULT_OWNER_TITLE,
+  DEFAULT_ROOM_NAME,
+  deriveDmRoomId,
+  generateRandomId,
+  getMessagePreviewText,
+  isKeepMemoRoom,
+  isValidEntityId,
+  isValidOwnerStyle,
+  MAX_MESSAGE_TEXT_LENGTH,
+  MAX_READ_BY_COUNT,
+  sanitizeNickname,
+  sanitizeOwnerTitle,
+  sanitizeRoomName,
+  sanitizeStatusMessage,
+  sha256Hex,
+  toggleChecklistLineAtIndex,
+  togglePollVote,
+  toggleReactionMap,
+  type ChatMessage,
+  type ChatUserProfile,
+  type FriendEntry,
+  type ReplyRef,
+  type RoomNote,
+  type RoomPoll,
+  type RoomSummary,
+  type ScheduledMessage,
+} from '../utils/chatLogic';
+import {
+  sendPushToSubscriptions,
+  type StoredPushSubscriptionPayload,
+} from '../utils/notifications';
+import { mergeRoomParticipantIds } from '../utils/pushHelpers';
+
+function toMillis(val: unknown): number {
+  if (val instanceof Timestamp) {
+    return val.toMillis();
+  }
+  if (typeof val === 'number' && Number.isFinite(val)) {
+    return val;
+  }
+  return Date.now();
+}
+
+function buildOwnerProfileFields(profile: ChatUserProfile) {
+  return {
+    isOwner: Boolean(profile.isOwner),
+    ownerStyle: isValidOwnerStyle(profile.ownerStyle) ? profile.ownerStyle : DEFAULT_OWNER_STYLE,
+    ownerTitle:
+      sanitizeOwnerTitle(profile.ownerTitle || DEFAULT_OWNER_TITLE) || DEFAULT_OWNER_TITLE,
+  };
+}
+
+function buildOwnerSenderFields(profile: ChatUserProfile) {
+  return {
+    senderIsOwner: Boolean(profile.isOwner),
+    senderOwnerStyle: isValidOwnerStyle(profile.ownerStyle)
+      ? profile.ownerStyle
+      : DEFAULT_OWNER_STYLE,
+    senderOwnerTitle:
+      sanitizeOwnerTitle(profile.ownerTitle || DEFAULT_OWNER_TITLE) || DEFAULT_OWNER_TITLE,
+  };
+}
+
+export async function syncUserProfileToCloud(profile: ChatUserProfile): Promise<void> {
+  const path = `users/${profile.userId}`;
+  const userRef = doc(db, 'users', profile.userId);
+  const ownerFields = buildOwnerProfileFields(profile);
+  try {
+    const snap = await getDoc(userRef);
+    if (!snap.exists()) {
+      await setDoc(userRef, {
+        userId: profile.userId,
+        nickname: sanitizeNickname(profile.nickname) || 'ゲスト',
+        statusMessage: sanitizeStatusMessage(profile.statusMessage),
+        avatarUrl: profile.avatarUrl.slice(0, 180000),
+        ...ownerFields,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(userRef, {
+        nickname: sanitizeNickname(profile.nickname) || 'ゲスト',
+        statusMessage: sanitizeStatusMessage(profile.statusMessage),
+        avatarUrl: profile.avatarUrl.slice(0, 180000),
+        ...ownerFields,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function fetchUserProfileById(userId: string): Promise<ChatUserProfile | null> {
+  const cleanId = userId.trim();
+  const path = `users/${cleanId}`;
+  try {
+    const snap = await getDoc(doc(db, 'users', cleanId));
+    if (!snap.exists()) return null;
+    const data = snap.data();
+    return {
+      userId: typeof data.userId === 'string' ? data.userId : cleanId,
+      nickname: typeof data.nickname === 'string' ? data.nickname : 'ゲスト',
+      statusMessage: typeof data.statusMessage === 'string' ? data.statusMessage : '',
+      avatarUrl: typeof data.avatarUrl === 'string' ? data.avatarUrl : '',
+      isOwner: data.isOwner === true,
+      ownerStyle: isValidOwnerStyle(data.ownerStyle) ? data.ownerStyle : DEFAULT_OWNER_STYLE,
+      ownerTitle:
+        typeof data.ownerTitle === 'string' && data.ownerTitle.trim()
+          ? sanitizeOwnerTitle(data.ownerTitle)
+          : DEFAULT_OWNER_TITLE,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export async function fetchMultipleUserProfiles(
+  userIds: ReadonlyArray<string>
+): Promise<Record<string, ChatUserProfile>> {
+  const uniqueIds = Array.from(
+    new Set(userIds.map((id) => id.trim()).filter((id) => isValidEntityId(id)))
+  ).slice(0, 30);
+  const result: Record<string, ChatUserProfile> = {};
+  await Promise.all(
+    uniqueIds.map(async (id) => {
+      try {
+        const profile = await fetchUserProfileById(id);
+        if (profile) {
+          result[id] = profile;
+        }
+      } catch {
+        // Non-fatal skip for unavailable or virtual user profiles
+      }
+    })
+  );
+  return result;
+}
+
+export async function addFriendById(
+  myProfile: ChatUserProfile,
+  targetUserId: string
+): Promise<FriendEntry> {
+  const cleanTargetId = targetUserId.trim();
+  if (!cleanTargetId || !/^[a-zA-Z0-9_-]{1,64}$/.test(cleanTargetId)) {
+    throw new Error('有効なユーザーIDを入力してください');
+  }
+  if (cleanTargetId === myProfile.userId) {
+    throw new Error('自分自身は友達に追加できません');
+  }
+
+  await syncUserProfileToCloud(myProfile);
+
+  const targetProfile = await fetchUserProfileById(cleanTargetId);
+  if (!targetProfile) {
+    throw new Error('該当するユーザーIDが見つかりません。相手に一度アプリを開いてもらってください。');
+  }
+
+  const dmRoomId = deriveDmRoomId(myProfile.userId, cleanTargetId);
+  const roomRef = doc(db, 'rooms', dmRoomId);
+
+  try {
+    const roomSnap = await getDoc(roomRef);
+    if (!roomSnap.exists()) {
+      await setDoc(roomRef, {
+        roomId: dmRoomId,
+        type: 'dm',
+        name: targetProfile.nickname,
+        memberIds: [myProfile.userId, cleanTargetId],
+        lastMessageText: '',
+        lastMessageAtMs: 0,
+        lastSenderId: '',
+        pinnedMessageId: '',
+        pinnedPreview: '',
+        pinnedSenderName: '',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `rooms/${dmRoomId}`);
+  }
+
+  const myFriendPath = `users/${myProfile.userId}/friends/${cleanTargetId}`;
+  const targetOwnerFields = buildOwnerProfileFields(targetProfile);
+  try {
+    const myFriendRef = doc(db, 'users', myProfile.userId, 'friends', cleanTargetId);
+    const existingSnap = await getDoc(myFriendRef);
+    if (!existingSnap.exists()) {
+      await setDoc(myFriendRef, {
+        friendId: cleanTargetId,
+        ownerId: myProfile.userId,
+        nickname: targetProfile.nickname,
+        statusMessage: targetProfile.statusMessage,
+        avatarUrl: targetProfile.avatarUrl,
+        ...targetOwnerFields,
+        roomId: dmRoomId,
+        addedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(myFriendRef, {
+        nickname: targetProfile.nickname,
+        statusMessage: targetProfile.statusMessage,
+        avatarUrl: targetProfile.avatarUrl,
+        ...targetOwnerFields,
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, myFriendPath);
+  }
+
+  const reverseFriendPath = `users/${cleanTargetId}/friends/${myProfile.userId}`;
+  try {
+    const reverseRef = doc(db, 'users', cleanTargetId, 'friends', myProfile.userId);
+    const revSnap = await getDoc(reverseRef);
+    if (!revSnap.exists()) {
+      await setDoc(reverseRef, {
+        friendId: myProfile.userId,
+        ownerId: cleanTargetId,
+        nickname: myProfile.nickname,
+        statusMessage: myProfile.statusMessage,
+        avatarUrl: myProfile.avatarUrl,
+        ...buildOwnerProfileFields(myProfile),
+        roomId: dmRoomId,
+        addedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    console.warn('Reciprocal friend sync failed:', reverseFriendPath, error);
+  }
+
+  await upsertUserRoomEntry(myProfile.userId, {
+    roomId: dmRoomId,
+    type: 'dm',
+    name: targetProfile.nickname,
+    memberIds: [myProfile.userId, cleanTargetId],
+  });
+  await upsertUserRoomEntry(cleanTargetId, {
+    roomId: dmRoomId,
+    type: 'dm',
+    name: myProfile.nickname,
+    memberIds: [myProfile.userId, cleanTargetId],
+  });
+
+  return {
+    friendId: cleanTargetId,
+    ownerId: myProfile.userId,
+    nickname: targetProfile.nickname,
+    statusMessage: targetProfile.statusMessage,
+    avatarUrl: targetProfile.avatarUrl,
+    ...targetOwnerFields,
+    roomId: dmRoomId,
+    addedAtMs: Date.now(),
+  };
+}
+
+export function subscribeToFriends(
+  userId: string,
+  onFriends: (friends: FriendEntry[]) => void,
+  onError: (err: Error) => void
+): Unsubscribe {
+  const path = `users/${userId}/friends`;
+  const q = query(
+    collection(db, 'users', userId, 'friends'),
+    where('ownerId', '==', userId),
+    limit(100)
+  );
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const list: FriendEntry[] = snapshot.docs.map((d) => {
+        const data = d.data();
+        return {
+          friendId: typeof data.friendId === 'string' ? data.friendId : d.id,
+          ownerId: typeof data.ownerId === 'string' ? data.ownerId : userId,
+          nickname: typeof data.nickname === 'string' ? data.nickname : '友達',
+          statusMessage: typeof data.statusMessage === 'string' ? data.statusMessage : '',
+          avatarUrl: typeof data.avatarUrl === 'string' ? data.avatarUrl : '',
+          isOwner: data.isOwner === true,
+          ownerStyle: isValidOwnerStyle(data.ownerStyle) ? data.ownerStyle : DEFAULT_OWNER_STYLE,
+          ownerTitle:
+            typeof data.ownerTitle === 'string' && data.ownerTitle.trim()
+              ? sanitizeOwnerTitle(data.ownerTitle)
+              : DEFAULT_OWNER_TITLE,
+          roomId: typeof data.roomId === 'string' ? data.roomId : '',
+          addedAtMs: toMillis(data.addedAt),
+        };
+      });
+      list.sort((a, b) => b.addedAtMs - a.addedAtMs);
+      onFriends(list);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch (wrapped) {
+        onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+      }
+    }
+  );
+}
+
+async function upsertUserRoomEntry(
+  ownerId: string,
+  params: {
+    roomId: string;
+    type: 'dm' | 'group';
+    name: string;
+    memberIds: string[];
+    lastMessageText?: string;
+    lastMessageAtMs?: number;
+    lastSenderId?: string;
+  }
+): Promise<void> {
+  if (!ownerId || ownerId === AI_FRIEND_USER_ID) return;
+  const cleanName = sanitizeRoomName(params.name) || DEFAULT_ROOM_NAME;
+  const refDoc = doc(db, 'users', ownerId, 'rooms', params.roomId);
+  try {
+    const snap = await getDoc(refDoc);
+    if (!snap.exists()) {
+      await setDoc(refDoc, {
+        ownerId,
+        roomId: params.roomId,
+        type: params.type,
+        name: cleanName,
+        memberIds: params.memberIds.slice(0, 30),
+        lastMessageText: (params.lastMessageText ?? '').slice(0, 120),
+        lastMessageAtMs: params.lastMessageAtMs ?? 0,
+        lastSenderId: (params.lastSenderId ?? '').slice(0, 64),
+        isPinned: false,
+        updatedAt: serverTimestamp(),
+      });
+    } else if (
+      params.lastMessageText !== undefined ||
+      params.lastMessageAtMs !== undefined ||
+      params.lastSenderId !== undefined
+    ) {
+      const existingData = snap.data();
+      if (existingData.isPinned === undefined) {
+        return;
+      }
+      await updateDoc(refDoc, {
+        ...(params.lastMessageText !== undefined
+          ? { lastMessageText: params.lastMessageText.slice(0, 120) }
+          : {}),
+        ...(params.lastMessageAtMs !== undefined
+          ? { lastMessageAtMs: params.lastMessageAtMs }
+          : {}),
+        ...(params.lastSenderId !== undefined
+          ? { lastSenderId: params.lastSenderId.slice(0, 64) }
+          : {}),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    console.warn(`User room index sync skipped for users/${ownerId}/rooms/${params.roomId}:`, error);
+  }
+}
+
+export async function toggleRoomPinned(
+  userId: string,
+  roomId: string,
+  nextPinned: boolean
+): Promise<void> {
+  const path = `users/${userId}/rooms/${roomId}`;
+  try {
+    await updateDoc(doc(db, 'users', userId, 'rooms', roomId), {
+      isPinned: nextPinned,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export function subscribeToMyRooms(
+  userId: string,
+  onRooms: (rooms: RoomSummary[]) => void,
+  onError: (err: Error) => void
+): Unsubscribe {
+  const path = `users/${userId}/rooms`;
+  const q = query(
+    collection(db, 'users', userId, 'rooms'),
+    where('ownerId', '==', userId),
+    limit(50)
+  );
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const list: RoomSummary[] = snapshot.docs.map((d) => parseRoomDoc(d.id, d.data()));
+      list.sort((a, b) => {
+        if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
+        return b.lastMessageAtMs - a.lastMessageAtMs;
+      });
+      onRooms(list);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch (wrapped) {
+        onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+      }
+    }
+  );
+}
+
+function parseRoomDoc(id: string, data: Record<string, unknown>): RoomSummary {
+  const type =
+    data.type === 'dm' || data.type === 'group' ? data.type : 'passphrase';
+  return {
+    roomId: typeof data.roomId === 'string' ? data.roomId : id,
+    type,
+    name: typeof data.name === 'string' ? data.name : DEFAULT_ROOM_NAME,
+    memberIds: Array.isArray(data.memberIds)
+      ? data.memberIds.filter((v): v is string => typeof v === 'string')
+      : [],
+    lastMessageText: typeof data.lastMessageText === 'string' ? data.lastMessageText : '',
+    lastMessageAtMs: typeof data.lastMessageAtMs === 'number' ? data.lastMessageAtMs : 0,
+    lastSenderId: typeof data.lastSenderId === 'string' ? data.lastSenderId : '',
+    pinnedMessageId: typeof data.pinnedMessageId === 'string' ? data.pinnedMessageId : '',
+    pinnedPreview: typeof data.pinnedPreview === 'string' ? data.pinnedPreview : '',
+    pinnedSenderName: typeof data.pinnedSenderName === 'string' ? data.pinnedSenderName : '',
+    isPinned: data.isPinned === true,
+  };
+}
+
+export async function createGroupRoom(
+  myUserId: string,
+  groupName: string,
+  friendIds: string[]
+): Promise<RoomSummary> {
+  const roomId = generateRandomId('grp');
+  const cleanName = sanitizeRoomName(groupName) || 'グループトーク';
+  const members = Array.from(new Set([myUserId, ...friendIds])).slice(0, 30);
+  const nowMs = Date.now();
+  const path = `rooms/${roomId}`;
+  try {
+    await setDoc(doc(db, 'rooms', roomId), {
+      roomId,
+      type: 'group',
+      name: cleanName,
+      memberIds: members,
+      lastMessageText: 'グループを作成しました',
+      lastMessageAtMs: nowMs,
+      lastSenderId: myUserId,
+      pinnedMessageId: '',
+      pinnedPreview: '',
+      pinnedSenderName: '',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+
+  await Promise.all(
+    members.map((memberId) =>
+      upsertUserRoomEntry(memberId, {
+        roomId,
+        type: 'group',
+        name: cleanName,
+        memberIds: members,
+        lastMessageText: 'グループを作成しました',
+        lastMessageAtMs: nowMs,
+        lastSenderId: myUserId,
+      })
+    )
+  );
+
+  return {
+    roomId,
+    type: 'group',
+    name: cleanName,
+    memberIds: members,
+    lastMessageText: 'グループを作成しました',
+    lastMessageAtMs: nowMs,
+    lastSenderId: myUserId,
+    pinnedMessageId: '',
+    pinnedPreview: '',
+    pinnedSenderName: '',
+    isPinned: false,
+  };
+}
+
+export async function ensureRoomExists(
+  roomDocId: string,
+  roomName: string,
+  type: 'passphrase' | 'dm' | 'group' = 'passphrase',
+  memberIds: string[] = []
+): Promise<void> {
+  const path = `rooms/${roomDocId}`;
+  const roomRef = doc(db, 'rooms', roomDocId);
+  try {
+    const snap = await getDoc(roomRef);
+    const cleanName = sanitizeRoomName(roomName) || DEFAULT_ROOM_NAME;
+    const { nextMemberIds: initialMembers } = mergeRoomParticipantIds(
+      [],
+      memberIds,
+      isValidEntityId,
+      type === 'passphrase' ? [AI_FRIEND_USER_ID] : []
+    );
+
+    if (!snap.exists()) {
+      await setDoc(roomRef, {
+        roomId: roomDocId,
+        type,
+        name: cleanName,
+        memberIds: initialMembers,
+        lastMessageText: '',
+        lastMessageAtMs: 0,
+        lastSenderId: '',
+        pinnedMessageId: '',
+        pinnedPreview: '',
+        pinnedSenderName: '',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else if (memberIds.length > 0) {
+      const snapData = snap.data();
+      const existingType =
+        snapData.type === 'dm' || snapData.type === 'group' ? snapData.type : 'passphrase';
+      const existingMembers = Array.isArray(snapData.memberIds)
+        ? snapData.memberIds.filter((v): v is string => typeof v === 'string')
+        : [];
+      const { nextMemberIds, changed } = mergeRoomParticipantIds(
+        existingMembers,
+        memberIds,
+        isValidEntityId,
+        existingType === 'passphrase' ? [AI_FRIEND_USER_ID] : []
+      );
+      if (changed && (existingType === 'passphrase' || existingMembers.length < 2)) {
+        await updateDoc(roomRef, {
+          memberIds: nextMemberIds,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+    if (type === 'dm' || type === 'group') {
+      await Promise.all(
+        initialMembers.slice(0, 30).map((memberId) =>
+          upsertUserRoomEntry(memberId, {
+            roomId: roomDocId,
+            type,
+            name: cleanName,
+            memberIds: initialMembers,
+          })
+        )
+      );
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export function subscribeToRoom(
+  roomDocId: string,
+  onRoom: (room: RoomSummary | null) => void,
+  onError: (err: Error) => void
+): Unsubscribe {
+  const path = `rooms/${roomDocId}`;
+  return onSnapshot(
+    doc(db, 'rooms', roomDocId),
+    (snap) => {
+      if (!snap.exists()) {
+        onRoom(null);
+        return;
+      }
+      onRoom(parseRoomDoc(snap.id, snap.data()));
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.GET, path);
+      } catch (wrapped) {
+        onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+      }
+    }
+  );
+}
+
+export function subscribeToRoomMessages(
+  roomDocId: string,
+  onMessages: (messages: ChatMessage[]) => void,
+  onError: (error: Error) => void
+): Unsubscribe {
+  const path = `rooms/${roomDocId}/messages`;
+  const q = query(
+    collection(db, 'rooms', roomDocId, 'messages'),
+    where('roomId', '==', roomDocId),
+    limit(250)
+  );
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const items: ChatMessage[] = snapshot.docs.map((d) => {
+        const data = d.data();
+        const rawReply = data.replyTo;
+        const replyTo: ReplyRef | null =
+          rawReply &&
+          typeof rawReply === 'object' &&
+          typeof rawReply.messageId === 'string' &&
+          typeof rawReply.senderName === 'string'
+            ? {
+                messageId: rawReply.messageId,
+                senderName: rawReply.senderName,
+                preview: typeof rawReply.preview === 'string' ? rawReply.preview : '',
+              }
+            : null;
+
+        const rawReactions = data.reactions;
+        const reactions: Record<string, string> = {};
+        if (rawReactions && typeof rawReactions === 'object') {
+          for (const [k, v] of Object.entries(rawReactions as Record<string, unknown>)) {
+            if (typeof v === 'string') reactions[k] = v;
+          }
+        }
+
+        const msgType: ChatMessage['type'] =
+          data.type === 'image' || data.type === 'sticker' || data.type === 'voice'
+            ? data.type
+            : 'text';
+
+        return {
+          id: typeof data.id === 'string' ? data.id : d.id,
+          roomId: typeof data.roomId === 'string' ? data.roomId : roomDocId,
+          senderId: typeof data.senderId === 'string' ? data.senderId : 'unknown',
+          senderName: typeof data.senderName === 'string' ? data.senderName : 'ゲスト',
+          senderAvatarUrl:
+            typeof data.senderAvatarUrl === 'string' ? data.senderAvatarUrl : '',
+          senderIsOwner: data.senderIsOwner === true,
+          senderOwnerStyle: isValidOwnerStyle(data.senderOwnerStyle)
+            ? data.senderOwnerStyle
+            : DEFAULT_OWNER_STYLE,
+          senderOwnerTitle:
+            typeof data.senderOwnerTitle === 'string' && data.senderOwnerTitle.trim()
+              ? sanitizeOwnerTitle(data.senderOwnerTitle)
+              : DEFAULT_OWNER_TITLE,
+          type: msgType,
+          text: typeof data.text === 'string' ? data.text : '',
+          imageUrl: typeof data.imageUrl === 'string' ? data.imageUrl : '',
+          stickerId: typeof data.stickerId === 'string' ? data.stickerId : '',
+          audioUrl: typeof data.audioUrl === 'string' ? data.audioUrl : '',
+          audioDurationSec:
+            typeof data.audioDurationSec === 'number' && Number.isFinite(data.audioDurationSec)
+              ? data.audioDurationSec
+              : 0,
+          ttlSeconds:
+            typeof data.ttlSeconds === 'number' && Number.isFinite(data.ttlSeconds)
+              ? data.ttlSeconds
+              : 0,
+          expireAtMs:
+            typeof data.expireAtMs === 'number' && Number.isFinite(data.expireAtMs)
+              ? data.expireAtMs
+              : 0,
+          replyTo,
+          reactions,
+          readBy: Array.isArray(data.readBy)
+            ? data.readBy.filter((v): v is string => typeof v === 'string')
+            : [],
+          createdAtMs: toMillis(data.createdAt),
+          updatedAtMs: toMillis(data.updatedAt),
+          editedAtMs:
+            typeof data.editedAtMs === 'number' && Number.isFinite(data.editedAtMs)
+              ? data.editedAtMs
+              : 0,
+        };
+      });
+
+      items.sort((a, b) => a.createdAtMs - b.createdAtMs || a.id.localeCompare(b.id));
+      onMessages(items);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch (wrapped) {
+        onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+      }
+    }
+  );
+}
+
+async function updateRoomLastMessage(
+  roomDocId: string,
+  lastMessageText: string,
+  lastSenderId: string,
+  lastSenderName?: string
+): Promise<void> {
+  const nowMs = Date.now();
+  const cleanPreview = lastMessageText.slice(0, 120);
+  try {
+    const roomRef = doc(db, 'rooms', roomDocId);
+    await updateDoc(roomRef, {
+      lastMessageText: cleanPreview,
+      lastMessageAtMs: nowMs,
+      lastSenderId,
+      updatedAt: serverTimestamp(),
+    });
+
+    const snap = await getDoc(roomRef);
+    if (!snap.exists()) return;
+    const data = snap.data();
+    if ((data.type === 'dm' || data.type === 'group') && Array.isArray(data.memberIds)) {
+      const members = data.memberIds.filter((v): v is string => typeof v === 'string').slice(0, 30);
+      const fallbackName =
+        data.type === 'dm'
+          ? (lastSenderName || 'トーク')
+          : (typeof data.name === 'string' ? data.name : DEFAULT_ROOM_NAME);
+      await Promise.all(
+        members.map((memberId) =>
+          upsertUserRoomEntry(memberId, {
+            roomId: roomDocId,
+            type: data.type,
+            name: fallbackName,
+            memberIds: members,
+            lastMessageText: cleanPreview,
+            lastMessageAtMs: nowMs,
+            lastSenderId,
+          })
+        )
+      );
+    }
+  } catch {
+    // Non-fatal if room summary update races
+  }
+}
+
+function clampTtl(ttlSeconds: number = 0): number {
+  return Math.max(0, Math.min(86400, Math.floor(ttlSeconds || 0)));
+}
+
+export async function sendTextMessage(params: {
+  roomDocId: string;
+  roomName: string;
+  senderProfile: ChatUserProfile;
+  text: string;
+  replyTo?: ReplyRef | null;
+  ttlSeconds?: number;
+}): Promise<void> {
+  const { roomDocId, roomName, senderProfile, text, replyTo = null, ttlSeconds = 0 } = params;
+  const cleanText = text.trim().slice(0, MAX_MESSAGE_TEXT_LENGTH);
+  if (!cleanText) return;
+
+  await ensureRoomExists(
+    roomDocId,
+    roomName,
+    'passphrase',
+    senderProfile.userId !== AI_FRIEND_USER_ID ? [senderProfile.userId] : []
+  );
+
+  const messageId = generateRandomId('m');
+  const path = `rooms/${roomDocId}/messages/${messageId}`;
+  try {
+    await setDoc(doc(db, 'rooms', roomDocId, 'messages', messageId), {
+      id: messageId,
+      roomId: roomDocId,
+      senderId: senderProfile.userId,
+      senderName: sanitizeNickname(senderProfile.nickname) || 'ゲスト',
+      senderAvatarUrl: senderProfile.avatarUrl.slice(0, 180000),
+      ...buildOwnerSenderFields(senderProfile),
+      type: 'text',
+      text: cleanText,
+      imageUrl: '',
+      stickerId: '',
+      audioUrl: '',
+      audioDurationSec: 0,
+      ttlSeconds: clampTtl(ttlSeconds),
+      expireAtMs: 0,
+      replyTo,
+      reactions: {},
+      readBy: [],
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await updateRoomLastMessage(roomDocId, cleanText, senderProfile.userId);
+    if (senderProfile.userId !== AI_FRIEND_USER_ID) {
+      void dispatchWebPushForRoomMessage({
+        roomDocId,
+        roomName,
+        myUserId: senderProfile.userId,
+        senderName: sanitizeNickname(senderProfile.nickname) || '新着メッセージ',
+        body: cleanText,
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function sendOwnerAnnouncement(params: {
+  roomDocId: string;
+  roomName: string;
+  senderProfile: ChatUserProfile;
+  text: string;
+  pinAnnouncement?: boolean;
+}): Promise<void> {
+  const { roomDocId, roomName, senderProfile, text, pinAnnouncement = true } = params;
+  const cleanBody = text.trim();
+  if (!cleanBody) return;
+  const titleTag =
+    sanitizeOwnerTitle(senderProfile.ownerTitle || DEFAULT_OWNER_TITLE) || DEFAULT_OWNER_TITLE;
+  const formatted = `👑 【${titleTag} 公式アナウンス】\n${cleanBody}`.slice(
+    0,
+    MAX_MESSAGE_TEXT_LENGTH
+  );
+
+  await ensureRoomExists(
+    roomDocId,
+    roomName,
+    'passphrase',
+    senderProfile.userId !== AI_FRIEND_USER_ID ? [senderProfile.userId] : []
+  );
+  const messageId = generateRandomId('m');
+  const path = `rooms/${roomDocId}/messages/${messageId}`;
+  const senderName = sanitizeNickname(senderProfile.nickname) || 'オーナー';
+  try {
+    await setDoc(doc(db, 'rooms', roomDocId, 'messages', messageId), {
+      id: messageId,
+      roomId: roomDocId,
+      senderId: senderProfile.userId,
+      senderName,
+      senderAvatarUrl: senderProfile.avatarUrl.slice(0, 180000),
+      ...buildOwnerSenderFields({ ...senderProfile, isOwner: true }),
+      type: 'text',
+      text: formatted,
+      imageUrl: '',
+      stickerId: '',
+      audioUrl: '',
+      audioDurationSec: 0,
+      ttlSeconds: 0,
+      expireAtMs: 0,
+      replyTo: null,
+      reactions: {},
+      readBy: [],
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await updateRoomLastMessage(roomDocId, formatted, senderProfile.userId);
+    if (pinAnnouncement) {
+      await updateDoc(doc(db, 'rooms', roomDocId), {
+        pinnedMessageId: messageId,
+        pinnedPreview: formatted.replace(/\s+/g, ' ').slice(0, 120),
+        pinnedSenderName: senderName.slice(0, 40),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    if (senderProfile.userId !== AI_FRIEND_USER_ID) {
+      void dispatchWebPushForRoomMessage({
+        roomDocId,
+        roomName,
+        myUserId: senderProfile.userId,
+        senderName,
+        body: formatted,
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function sendStickerMessage(params: {
+  roomDocId: string;
+  roomName: string;
+  senderProfile: ChatUserProfile;
+  stickerId: string;
+  replyTo?: ReplyRef | null;
+  ttlSeconds?: number;
+}): Promise<void> {
+  const { roomDocId, roomName, senderProfile, stickerId, replyTo = null, ttlSeconds = 0 } = params;
+  await ensureRoomExists(
+    roomDocId,
+    roomName,
+    'passphrase',
+    senderProfile.userId !== AI_FRIEND_USER_ID ? [senderProfile.userId] : []
+  );
+
+  const messageId = generateRandomId('m');
+  const path = `rooms/${roomDocId}/messages/${messageId}`;
+  try {
+    await setDoc(doc(db, 'rooms', roomDocId, 'messages', messageId), {
+      id: messageId,
+      roomId: roomDocId,
+      senderId: senderProfile.userId,
+      senderName: sanitizeNickname(senderProfile.nickname) || 'ゲスト',
+      senderAvatarUrl: senderProfile.avatarUrl.slice(0, 180000),
+      ...buildOwnerSenderFields(senderProfile),
+      type: 'sticker',
+      text: '',
+      imageUrl: '',
+      stickerId: stickerId.slice(0, 64),
+      audioUrl: '',
+      audioDurationSec: 0,
+      ttlSeconds: clampTtl(ttlSeconds),
+      expireAtMs: 0,
+      replyTo,
+      reactions: {},
+      readBy: [],
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await updateRoomLastMessage(roomDocId, 'スタンプを送信しました', senderProfile.userId);
+    if (senderProfile.userId !== AI_FRIEND_USER_ID) {
+      void dispatchWebPushForRoomMessage({
+        roomDocId,
+        roomName,
+        myUserId: senderProfile.userId,
+        senderName: sanitizeNickname(senderProfile.nickname) || '新着メッセージ',
+        body: 'スタンプを送信しました',
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+async function compressImage(
+  file: File,
+  maxDimension: number,
+  quality: number
+): Promise<{ blob: Blob; dataUrl: string }> {
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('画像の読み込みに失敗しました'));
+      el.src = objectUrl;
+    });
+
+    const scale = Math.min(1, maxDimension / Math.max(img.width, img.height, 1));
+    const width = Math.max(1, Math.round(img.width * scale));
+    const height = Math.max(1, Math.round(img.height * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('画像処理コンテキストを取得できませんでした');
+    }
+    ctx.drawImage(img, 0, 0, width, height);
+
+    const dataUrl = canvas.toDataURL('image/jpeg', quality);
+    const blob = await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob(
+        (b) => {
+          if (b) resolve(b);
+          else reject(new Error('画像データの生成に失敗しました'));
+        },
+        'image/jpeg',
+        quality
+      );
+    });
+
+    return { blob, dataUrl };
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+export async function compressAvatarImage(file: File): Promise<string> {
+  for (const [dim, q] of [
+    [256, 0.78],
+    [192, 0.68],
+    [140, 0.58],
+  ] as const) {
+    const { dataUrl } = await compressImage(file, dim, q);
+    if (dataUrl.length <= 170000) {
+      return dataUrl;
+    }
+  }
+  throw new Error('プロフィール画像のサイズが大きすぎます');
+}
+
+let storageUnavailableForSession = false;
+
+async function uploadImageToStorageOrFallback(
+  file: File,
+  roomDocId: string,
+  messageId: string
+): Promise<string> {
+  const { blob } = await compressImage(file, 1080, 0.82);
+
+  if (!storageUnavailableForSession) {
+    try {
+      storage.maxUploadRetryTime = 2000;
+      storage.maxOperationRetryTime = 2000;
+      const storagePath = `rooms/${roomDocId}/images/${messageId}.jpg`;
+      const storageRef = ref(storage, storagePath);
+
+      const uploadPromise = (async () => {
+        await uploadBytes(storageRef, blob, { contentType: 'image/jpeg' });
+        return await getDownloadURL(storageRef);
+      })();
+
+      const timeoutPromise = new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('Storage upload timeout')), 2500)
+      );
+
+      const downloadUrl = await Promise.race([uploadPromise, timeoutPromise]);
+      if (downloadUrl && downloadUrl.length <= 350000) {
+        return downloadUrl;
+      }
+    } catch {
+      storageUnavailableForSession = true;
+    }
+  }
+
+  for (const [dim, q] of [
+    [720, 0.72],
+    [540, 0.62],
+    [400, 0.52],
+  ] as const) {
+    const { dataUrl } = await compressImage(file, dim, q);
+    if (dataUrl.length <= 340000) {
+      return dataUrl;
+    }
+  }
+
+  throw new Error('画像サイズが大きすぎます。別の画像をお選びください。');
+}
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      if (typeof reader.result === 'string') {
+        resolve(reader.result);
+      } else {
+        reject(new Error('音声データの変換に失敗しました'));
+      }
+    };
+    reader.onerror = () => reject(new Error('音声データの読み込みに失敗しました'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function uploadAudioToStorageOrFallback(
+  blob: Blob,
+  roomDocId: string,
+  messageId: string
+): Promise<string> {
+  if (!storageUnavailableForSession) {
+    try {
+      storage.maxUploadRetryTime = 2000;
+      storage.maxOperationRetryTime = 2000;
+      const storagePath = `rooms/${roomDocId}/voice/${messageId}.webm`;
+      const storageRef = ref(storage, storagePath);
+
+      const uploadPromise = (async () => {
+        await uploadBytes(storageRef, blob, { contentType: blob.type || 'audio/webm' });
+        return await getDownloadURL(storageRef);
+      })();
+
+      const timeoutPromise = new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('Storage upload timeout')), 2500)
+      );
+
+      const downloadUrl = await Promise.race([uploadPromise, timeoutPromise]);
+      if (downloadUrl && downloadUrl.length <= 350000) {
+        return downloadUrl;
+      }
+    } catch {
+      storageUnavailableForSession = true;
+    }
+  }
+
+  const dataUrl = await blobToDataUrl(blob);
+  if (dataUrl.length > 345000) {
+    throw new Error('音声メッセージが長すぎます（30秒以内で録音してください）');
+  }
+  return dataUrl;
+}
+
+export async function sendImageMessage(params: {
+  roomDocId: string;
+  roomName: string;
+  senderProfile: ChatUserProfile;
+  file: File;
+  replyTo?: ReplyRef | null;
+  ttlSeconds?: number;
+}): Promise<void> {
+  const { roomDocId, roomName, senderProfile, file, replyTo = null, ttlSeconds = 0 } = params;
+
+  await ensureRoomExists(
+    roomDocId,
+    roomName,
+    'passphrase',
+    senderProfile.userId !== AI_FRIEND_USER_ID ? [senderProfile.userId] : []
+  );
+
+  const messageId = generateRandomId('m');
+  const imageUrl = await uploadImageToStorageOrFallback(file, roomDocId, messageId);
+  const path = `rooms/${roomDocId}/messages/${messageId}`;
+
+  try {
+    await setDoc(doc(db, 'rooms', roomDocId, 'messages', messageId), {
+      id: messageId,
+      roomId: roomDocId,
+      senderId: senderProfile.userId,
+      senderName: sanitizeNickname(senderProfile.nickname) || 'ゲスト',
+      senderAvatarUrl: senderProfile.avatarUrl.slice(0, 180000),
+      ...buildOwnerSenderFields(senderProfile),
+      type: 'image',
+      text: '',
+      imageUrl,
+      stickerId: '',
+      audioUrl: '',
+      audioDurationSec: 0,
+      ttlSeconds: clampTtl(ttlSeconds),
+      expireAtMs: 0,
+      replyTo,
+      reactions: {},
+      readBy: [],
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await updateRoomLastMessage(roomDocId, '画像を送信しました', senderProfile.userId);
+    if (senderProfile.userId !== AI_FRIEND_USER_ID) {
+      void dispatchWebPushForRoomMessage({
+        roomDocId,
+        roomName,
+        myUserId: senderProfile.userId,
+        senderName: sanitizeNickname(senderProfile.nickname) || '新着メッセージ',
+        body: '画像を送信しました',
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function sendVoiceMessage(params: {
+  roomDocId: string;
+  roomName: string;
+  senderProfile: ChatUserProfile;
+  audioBlob: Blob;
+  durationSec: number;
+  replyTo?: ReplyRef | null;
+  ttlSeconds?: number;
+}): Promise<void> {
+  const {
+    roomDocId,
+    roomName,
+    senderProfile,
+    audioBlob,
+    durationSec,
+    replyTo = null,
+    ttlSeconds = 0,
+  } = params;
+
+  await ensureRoomExists(
+    roomDocId,
+    roomName,
+    'passphrase',
+    senderProfile.userId !== AI_FRIEND_USER_ID ? [senderProfile.userId] : []
+  );
+
+  const messageId = generateRandomId('m');
+  const audioUrl = await uploadAudioToStorageOrFallback(audioBlob, roomDocId, messageId);
+  const safeDuration = Math.max(1, Math.min(600, Math.round(durationSec || 1)));
+  const path = `rooms/${roomDocId}/messages/${messageId}`;
+
+  try {
+    await setDoc(doc(db, 'rooms', roomDocId, 'messages', messageId), {
+      id: messageId,
+      roomId: roomDocId,
+      senderId: senderProfile.userId,
+      senderName: sanitizeNickname(senderProfile.nickname) || 'ゲスト',
+      senderAvatarUrl: senderProfile.avatarUrl.slice(0, 180000),
+      ...buildOwnerSenderFields(senderProfile),
+      type: 'voice',
+      text: '',
+      imageUrl: '',
+      stickerId: '',
+      audioUrl,
+      audioDurationSec: safeDuration,
+      ttlSeconds: clampTtl(ttlSeconds),
+      expireAtMs: 0,
+      replyTo,
+      reactions: {},
+      readBy: [],
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await updateRoomLastMessage(roomDocId, '音声メッセージを送信しました', senderProfile.userId);
+    if (senderProfile.userId !== AI_FRIEND_USER_ID) {
+      void dispatchWebPushForRoomMessage({
+        roomDocId,
+        roomName,
+        myUserId: senderProfile.userId,
+        senderName: sanitizeNickname(senderProfile.nickname) || '新着メッセージ',
+        body: '音声メッセージを送信しました',
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function markMessagesAsRead(
+  roomDocId: string,
+  messageIds: string[],
+  myUserId: string
+): Promise<void> {
+  if (!messageIds.length || !myUserId) return;
+
+  await Promise.all(
+    messageIds.map(async (messageId) => {
+      const path = `rooms/${roomDocId}/messages/${messageId}`;
+      try {
+        const msgRef = doc(db, 'rooms', roomDocId, 'messages', messageId);
+        const snap = await getDoc(msgRef);
+        if (!snap.exists()) return;
+        const data = snap.data();
+        const currentReadBy = data.readBy;
+        if (
+          Array.isArray(currentReadBy) &&
+          (currentReadBy.includes(myUserId) || currentReadBy.length >= MAX_READ_BY_COUNT)
+        ) {
+          return;
+        }
+        // Skip strict update on pre-schema legacy docs lacking ttlSeconds
+        if (data.ttlSeconds === undefined) {
+          return;
+        }
+        const ttlSec = typeof data.ttlSeconds === 'number' ? data.ttlSeconds : 0;
+        const currentExpire = typeof data.expireAtMs === 'number' ? data.expireAtMs : 0;
+        const nextExpire =
+          ttlSec > 0 && currentExpire === 0
+            ? Date.now() + ttlSec * 1000
+            : currentExpire;
+
+        await updateDoc(msgRef, {
+          readBy: arrayUnion(myUserId),
+          ...(nextExpire !== currentExpire ? { expireAtMs: nextExpire } : {}),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (error) {
+        console.warn(`Non-fatal markMessagesAsRead failure at ${path}:`, error);
+      }
+    })
+  );
+}
+
+export async function deleteExpiredMessage(
+  roomDocId: string,
+  messageId: string
+): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'rooms', roomDocId, 'messages', messageId));
+  } catch {
+    // Non-fatal if already deleted by peer
+  }
+}
+
+export async function toggleMessageReaction(
+  roomDocId: string,
+  messageId: string,
+  currentReactions: Record<string, string>,
+  userId: string,
+  emoji: string
+): Promise<void> {
+  const path = `rooms/${roomDocId}/messages/${messageId}`;
+  const nextReactions = toggleReactionMap(currentReactions, userId, emoji);
+  if (Object.keys(nextReactions).length > 30) return;
+
+  try {
+    await updateDoc(doc(db, 'rooms', roomDocId, 'messages', messageId), {
+      reactions: nextReactions,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function pinMessageInRoom(
+  roomDocId: string,
+  message: ChatMessage
+): Promise<void> {
+  const path = `rooms/${roomDocId}`;
+  try {
+    await updateDoc(doc(db, 'rooms', roomDocId), {
+      pinnedMessageId: message.id,
+      pinnedPreview: getMessagePreviewText(message).slice(0, 120),
+      pinnedSenderName: message.senderName.slice(0, 40),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function unpinMessageInRoom(roomDocId: string): Promise<void> {
+  const path = `rooms/${roomDocId}`;
+  try {
+    await updateDoc(doc(db, 'rooms', roomDocId), {
+      pinnedMessageId: '',
+      pinnedPreview: '',
+      pinnedSenderName: '',
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function unsendMessage(
+  roomDocId: string,
+  messageId: string,
+  imageUrl?: string
+): Promise<void> {
+  const path = `rooms/${roomDocId}/messages/${messageId}`;
+  try {
+    await deleteDoc(doc(db, 'rooms', roomDocId, 'messages', messageId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+
+  if (imageUrl && imageUrl.startsWith('https://firebasestorage.googleapis.com')) {
+    try {
+      const storageRef = ref(storage, `rooms/${roomDocId}/images/${messageId}.jpg`);
+      await deleteObject(storageRef);
+    } catch {
+      // Ignore storage cleanup errors
+    }
+  }
+}
+
+export async function createScheduledMessage(params: {
+  ownerId: string;
+  roomId: string;
+  roomName: string;
+  text: string;
+  ttlSeconds?: number;
+  sendAtMs: number;
+}): Promise<ScheduledMessage> {
+  const scheduleId = generateRandomId('sch');
+  const cleanText = params.text.trim().slice(0, MAX_MESSAGE_TEXT_LENGTH);
+  const cleanRoomName = sanitizeRoomName(params.roomName) || DEFAULT_ROOM_NAME;
+  const ttlSeconds = clampTtl(params.ttlSeconds ?? 0);
+  const path = `users/${params.ownerId}/scheduled/${scheduleId}`;
+  try {
+    await setDoc(doc(db, 'users', params.ownerId, 'scheduled', scheduleId), {
+      scheduleId,
+      ownerId: params.ownerId,
+      roomId: params.roomId,
+      roomName: cleanRoomName,
+      text: cleanText,
+      ttlSeconds,
+      sendAtMs: params.sendAtMs,
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+
+  return {
+    id: scheduleId,
+    ownerId: params.ownerId,
+    roomId: params.roomId,
+    roomName: cleanRoomName,
+    text: cleanText,
+    ttlSeconds,
+    sendAtMs: params.sendAtMs,
+    createdAtMs: Date.now(),
+  };
+}
+
+export function subscribeToScheduledMessages(
+  userId: string,
+  onScheduled: (list: ScheduledMessage[]) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'users', userId, 'scheduled'),
+    where('ownerId', '==', userId),
+    limit(50)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list: ScheduledMessage[] = snap.docs.map((d) => {
+        const data = d.data();
+        return {
+          id: typeof data.scheduleId === 'string' ? data.scheduleId : d.id,
+          ownerId: typeof data.ownerId === 'string' ? data.ownerId : userId,
+          roomId: typeof data.roomId === 'string' ? data.roomId : '',
+          roomName: typeof data.roomName === 'string' ? data.roomName : DEFAULT_ROOM_NAME,
+          text: typeof data.text === 'string' ? data.text : '',
+          ttlSeconds: typeof data.ttlSeconds === 'number' ? data.ttlSeconds : 0,
+          sendAtMs: typeof data.sendAtMs === 'number' ? data.sendAtMs : Date.now(),
+          createdAtMs: toMillis(data.createdAt),
+        };
+      });
+      list.sort((a, b) => a.sendAtMs - b.sendAtMs);
+      onScheduled(list);
+    },
+    (err) => {
+      console.warn('Scheduled messages sync warning:', err);
+    }
+  );
+}
+
+export async function deleteScheduledMessage(
+  userId: string,
+  scheduleId: string
+): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'users', userId, 'scheduled', scheduleId));
+  } catch {
+    // Non-fatal if already dispatched/cancelled
+  }
+}
+
+export async function setTypingStatus(
+  roomDocId: string,
+  userId: string,
+  nickname: string,
+  isTyping: boolean
+): Promise<void> {
+  try {
+    await setDoc(doc(db, 'rooms', roomDocId, 'typing', userId), {
+      userId,
+      roomId: roomDocId,
+      nickname: sanitizeNickname(nickname) || 'ゲスト',
+      isTyping,
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Non-fatal typing status failure
+  }
+}
+
+export function subscribeToTyping(
+  roomDocId: string,
+  myUserId: string,
+  onTypingNames: (names: string[]) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'rooms', roomDocId, 'typing'),
+    where('roomId', '==', roomDocId),
+    limit(20)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const now = Date.now();
+      const activeNames = snap.docs
+        .map((d) => d.data())
+        .filter((d) => {
+          if (d.userId === myUserId || d.isTyping !== true) return false;
+          const updatedMs = toMillis(d.updatedAt);
+          return now - updatedMs < 8000;
+        })
+        .map((d) => (typeof d.nickname === 'string' ? d.nickname : '相手'));
+      onTypingNames(activeNames);
+    },
+    () => {
+      onTypingNames([]);
+    }
+  );
+}
+
+// --- Room Polls (投票・アンケート) ---
+
+export async function createRoomPoll(params: {
+  roomDocId: string;
+  roomName: string;
+  creatorProfile: ChatUserProfile;
+  question: string;
+  options: string[];
+  multiSelect: boolean;
+  isAnonymous: boolean;
+}): Promise<RoomPoll> {
+  const { roomDocId, roomName, creatorProfile, question, options, multiSelect, isAnonymous } =
+    params;
+  const cleanQuestion = question.trim().slice(0, 140);
+  const cleanOptions = options
+    .map((o) => o.trim().slice(0, 60))
+    .filter((o) => o.length > 0)
+    .slice(0, 6);
+  if (!cleanQuestion) {
+    throw new Error('質問を入力してください');
+  }
+  if (cleanOptions.length < 2) {
+    throw new Error('選択肢を2つ以上入力してください');
+  }
+
+  await ensureRoomExists(roomDocId, roomName);
+  const pollId = generateRandomId('poll');
+  const path = `rooms/${roomDocId}/polls/${pollId}`;
+  const creatorName = sanitizeNickname(creatorProfile.nickname) || 'ゲスト';
+
+  try {
+    await setDoc(doc(db, 'rooms', roomDocId, 'polls', pollId), {
+      pollId,
+      roomId: roomDocId,
+      creatorId: creatorProfile.userId,
+      creatorName,
+      question: cleanQuestion,
+      options: cleanOptions,
+      multiSelect: Boolean(multiSelect),
+      isAnonymous: Boolean(isAnonymous),
+      isClosed: false,
+      votes: {},
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+
+  const now = Date.now();
+  return {
+    pollId,
+    roomId: roomDocId,
+    creatorId: creatorProfile.userId,
+    creatorName,
+    question: cleanQuestion,
+    options: cleanOptions,
+    multiSelect: Boolean(multiSelect),
+    isAnonymous: Boolean(isAnonymous),
+    isClosed: false,
+    votes: {},
+    createdAtMs: now,
+    updatedAtMs: now,
+  };
+}
+
+export function subscribeToRoomPolls(
+  roomDocId: string,
+  onPolls: (polls: RoomPoll[]) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'rooms', roomDocId, 'polls'),
+    where('roomId', '==', roomDocId),
+    limit(50)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list: RoomPoll[] = snap.docs.map((d) => {
+        const data = d.data();
+        const rawVotes = data.votes;
+        const votes: Record<string, string> = {};
+        if (rawVotes && typeof rawVotes === 'object') {
+          for (const [k, v] of Object.entries(rawVotes as Record<string, unknown>)) {
+            if (typeof v === 'string') votes[k] = v;
+          }
+        }
+        return {
+          pollId: typeof data.pollId === 'string' ? data.pollId : d.id,
+          roomId: typeof data.roomId === 'string' ? data.roomId : roomDocId,
+          creatorId: typeof data.creatorId === 'string' ? data.creatorId : '',
+          creatorName: typeof data.creatorName === 'string' ? data.creatorName : 'ゲスト',
+          question: typeof data.question === 'string' ? data.question : '',
+          options: Array.isArray(data.options)
+            ? data.options.filter((v): v is string => typeof v === 'string')
+            : [],
+          multiSelect: data.multiSelect === true,
+          isAnonymous: data.isAnonymous === true,
+          isClosed: data.isClosed === true,
+          votes,
+          createdAtMs: toMillis(data.createdAt),
+          updatedAtMs: toMillis(data.updatedAt),
+        };
+      });
+      list.sort((a, b) => Number(a.isClosed) - Number(b.isClosed) || b.createdAtMs - a.createdAtMs);
+      onPolls(list);
+    },
+    (err) => {
+      console.warn('Polls sync warning:', err);
+    }
+  );
+}
+
+export async function voteOnRoomPoll(
+  roomDocId: string,
+  poll: RoomPoll,
+  userId: string,
+  optionIndex: number
+): Promise<void> {
+  if (poll.isClosed) return;
+  const nextVotes = togglePollVote(
+    poll.votes,
+    userId,
+    optionIndex,
+    poll.options.length,
+    poll.multiSelect
+  );
+  if (Object.keys(nextVotes).length > 100) return;
+
+  const path = `rooms/${roomDocId}/polls/${poll.pollId}`;
+  try {
+    await updateDoc(doc(db, 'rooms', roomDocId, 'polls', poll.pollId), {
+      votes: nextVotes,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function closeRoomPoll(
+  roomDocId: string,
+  pollId: string,
+  isClosed: boolean = true
+): Promise<void> {
+  const path = `rooms/${roomDocId}/polls/${pollId}`;
+  try {
+    await updateDoc(doc(db, 'rooms', roomDocId, 'polls', pollId), {
+      isClosed,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteRoomPoll(roomDocId: string, pollId: string): Promise<void> {
+  const path = `rooms/${roomDocId}/polls/${pollId}`;
+  try {
+    await deleteDoc(doc(db, 'rooms', roomDocId, 'polls', pollId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+// --- Room Shared Notes & Checklists (ノート / ToDo) ---
+
+export async function createRoomNote(params: {
+  roomDocId: string;
+  roomName: string;
+  authorProfile: ChatUserProfile;
+  title: string;
+  body: string;
+  checklist: string[];
+}): Promise<RoomNote> {
+  const { roomDocId, roomName, authorProfile, title, body, checklist } = params;
+  const cleanTitle = title.trim().slice(0, 80);
+  if (!cleanTitle) {
+    throw new Error('ノートのタイトルを入力してください');
+  }
+  const cleanBody = body.trim().slice(0, 1000);
+  const cleanChecklist = checklist
+    .map((line) => line.trim().slice(0, 120))
+    .filter((line) => line.length > 0)
+    .slice(0, 25);
+
+  await ensureRoomExists(roomDocId, roomName);
+  const noteId = generateRandomId('note');
+  const path = `rooms/${roomDocId}/notes/${noteId}`;
+  const authorName = sanitizeNickname(authorProfile.nickname) || 'ゲスト';
+
+  try {
+    await setDoc(doc(db, 'rooms', roomDocId, 'notes', noteId), {
+      noteId,
+      roomId: roomDocId,
+      authorId: authorProfile.userId,
+      authorName,
+      title: cleanTitle,
+      body: cleanBody,
+      checklist: cleanChecklist,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+
+  const now = Date.now();
+  return {
+    noteId,
+    roomId: roomDocId,
+    authorId: authorProfile.userId,
+    authorName,
+    title: cleanTitle,
+    body: cleanBody,
+    checklist: cleanChecklist,
+    createdAtMs: now,
+    updatedAtMs: now,
+  };
+}
+
+export function subscribeToRoomNotes(
+  roomDocId: string,
+  onNotes: (notes: RoomNote[]) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'rooms', roomDocId, 'notes'),
+    where('roomId', '==', roomDocId),
+    limit(50)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list: RoomNote[] = snap.docs.map((d) => {
+        const data = d.data();
+        return {
+          noteId: typeof data.noteId === 'string' ? data.noteId : d.id,
+          roomId: typeof data.roomId === 'string' ? data.roomId : roomDocId,
+          authorId: typeof data.authorId === 'string' ? data.authorId : '',
+          authorName: typeof data.authorName === 'string' ? data.authorName : 'ゲスト',
+          title: typeof data.title === 'string' ? data.title : '無題のノート',
+          body: typeof data.body === 'string' ? data.body : '',
+          checklist: Array.isArray(data.checklist)
+            ? data.checklist.filter((v): v is string => typeof v === 'string')
+            : [],
+          createdAtMs: toMillis(data.createdAt),
+          updatedAtMs: toMillis(data.updatedAt),
+        };
+      });
+      list.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+      onNotes(list);
+    },
+    (err) => {
+      console.warn('Notes sync warning:', err);
+    }
+  );
+}
+
+export async function toggleRoomNoteChecklistItem(
+  roomDocId: string,
+  note: RoomNote,
+  itemIndex: number
+): Promise<void> {
+  const nextChecklist = toggleChecklistLineAtIndex(note.checklist, itemIndex);
+  const path = `rooms/${roomDocId}/notes/${note.noteId}`;
+  try {
+    await updateDoc(doc(db, 'rooms', roomDocId, 'notes', note.noteId), {
+      checklist: nextChecklist,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteRoomNote(roomDocId: string, noteId: string): Promise<void> {
+  const path = `rooms/${roomDocId}/notes/${noteId}`;
+  try {
+    await deleteDoc(doc(db, 'rooms', roomDocId, 'notes', noteId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+// --- Forward Message to Another Room ---
+
+export async function forwardMessageToRoom(params: {
+  targetRoomId: string;
+  targetRoomName: string;
+  targetRoomType?: 'passphrase' | 'dm' | 'group';
+  targetMemberIds?: string[];
+  senderProfile: ChatUserProfile;
+  sourceMessage: ChatMessage;
+}): Promise<void> {
+  const {
+    targetRoomId,
+    targetRoomName,
+    targetRoomType = 'passphrase',
+    targetMemberIds = [],
+    senderProfile,
+    sourceMessage,
+  } = params;
+
+  await ensureRoomExists(targetRoomId, targetRoomName, targetRoomType, targetMemberIds);
+
+  const messageId = generateRandomId('m');
+  const path = `rooms/${targetRoomId}/messages/${messageId}`;
+  const cleanText =
+    sourceMessage.type === 'text'
+      ? sourceMessage.text.trim().slice(0, MAX_MESSAGE_TEXT_LENGTH)
+      : sourceMessage.text.slice(0, MAX_MESSAGE_TEXT_LENGTH);
+
+  try {
+    await setDoc(doc(db, 'rooms', targetRoomId, 'messages', messageId), {
+      id: messageId,
+      roomId: targetRoomId,
+      senderId: senderProfile.userId,
+      senderName: sanitizeNickname(senderProfile.nickname) || 'ゲスト',
+      senderAvatarUrl: senderProfile.avatarUrl.slice(0, 180000),
+      ...buildOwnerSenderFields(senderProfile),
+      type: sourceMessage.type,
+      text: cleanText,
+      imageUrl: sourceMessage.type === 'image' ? sourceMessage.imageUrl.slice(0, 350000) : '',
+      stickerId: sourceMessage.type === 'sticker' ? sourceMessage.stickerId.slice(0, 64) : '',
+      audioUrl: sourceMessage.type === 'voice' ? sourceMessage.audioUrl.slice(0, 350000) : '',
+      audioDurationSec:
+        sourceMessage.type === 'voice' ? Math.max(0, Math.min(600, sourceMessage.audioDurationSec)) : 0,
+      ttlSeconds: 0,
+      expireAtMs: 0,
+      replyTo: null,
+      reactions: {},
+      readBy: [],
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    const previewText = getMessagePreviewText(sourceMessage);
+    await updateRoomLastMessage(
+      targetRoomId,
+      previewText,
+      senderProfile.userId,
+      senderProfile.nickname
+    );
+    if (
+      senderProfile.userId !== AI_FRIEND_USER_ID &&
+      !isKeepMemoRoom(targetRoomId, senderProfile.userId)
+    ) {
+      void dispatchWebPushForRoomMessage({
+        roomDocId: targetRoomId,
+        roomName: targetRoomName,
+        myUserId: senderProfile.userId,
+        senderName: sanitizeNickname(senderProfile.nickname) || '新着メッセージ',
+        body: previewText,
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+// --- Message Editing & Group Management ---
+
+export async function editTextMessage(
+  roomDocId: string,
+  messageId: string,
+  newText: string
+): Promise<void> {
+  const cleanText = newText.trim().slice(0, MAX_MESSAGE_TEXT_LENGTH);
+  if (!cleanText) {
+    throw new Error('メッセージ内容を入力してください');
+  }
+  const path = `rooms/${roomDocId}/messages/${messageId}`;
+  try {
+    await updateDoc(doc(db, 'rooms', roomDocId, 'messages', messageId), {
+      text: cleanText,
+      editedAtMs: Date.now(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function renameGroupRoom(
+  roomDocId: string,
+  memberIds: string[],
+  newName: string
+): Promise<string> {
+  const cleanName = sanitizeRoomName(newName) || 'グループトーク';
+  const path = `rooms/${roomDocId}`;
+  try {
+    await updateDoc(doc(db, 'rooms', roomDocId), {
+      name: cleanName,
+      updatedAt: serverTimestamp(),
+    });
+    await Promise.all(
+      memberIds
+        .filter((uid) => Boolean(uid) && uid !== AI_FRIEND_USER_ID)
+        .slice(0, 30)
+        .map(async (uid) => {
+          try {
+            await updateDoc(doc(db, 'users', uid, 'rooms', roomDocId), {
+              name: cleanName,
+              updatedAt: serverTimestamp(),
+            });
+          } catch {
+            // Skip missing user room index
+          }
+        })
+    );
+    return cleanName;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function addMembersToGroupRoom(
+  roomDocId: string,
+  roomName: string,
+  currentMemberIds: string[],
+  newMemberIds: string[]
+): Promise<string[]> {
+  const merged = Array.from(new Set([...currentMemberIds, ...newMemberIds]))
+    .filter((uid) => Boolean(uid) && uid !== AI_FRIEND_USER_ID && isValidEntityId(uid))
+    .slice(0, 30);
+  const path = `rooms/${roomDocId}`;
+  try {
+    await updateDoc(doc(db, 'rooms', roomDocId), {
+      memberIds: merged,
+      updatedAt: serverTimestamp(),
+    });
+    await Promise.all(
+      merged.map(async (uid) => {
+        const userRoomRef = doc(db, 'users', uid, 'rooms', roomDocId);
+        const existingSnap = await getDoc(userRoomRef).catch(() => null);
+        if (!existingSnap || !existingSnap.exists()) {
+          await upsertUserRoomEntry(uid, {
+            roomId: roomDocId,
+            type: 'group',
+            name: roomName,
+            memberIds: merged,
+            lastMessageText: `${roomName}に参加しました`,
+            lastMessageAtMs: Date.now(),
+          });
+        } else {
+          try {
+            await updateDoc(userRoomRef, {
+              memberIds: merged,
+              updatedAt: serverTimestamp(),
+            });
+          } catch {
+            // Non-fatal index sync
+          }
+        }
+      })
+    );
+    return merged;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+// --- Web Push Subscriptions (Firestore + /api/push/send) ---
+
+export interface SavedPushSubscriptionDoc extends StoredPushSubscriptionPayload {
+  subId: string;
+  ownerId: string;
+}
+
+export interface SavePushSubscriptionResult {
+  ok: boolean;
+  subId: string;
+  error?: string;
+}
+
+export async function saveUserPushSubscription(
+  userId: string,
+  sub: StoredPushSubscriptionPayload,
+  platform: string = 'web'
+): Promise<SavePushSubscriptionResult> {
+  if (!userId || userId === AI_FRIEND_USER_ID) {
+    return { ok: false, subId: '', error: 'invalid_user' };
+  }
+  const subId = `sub_${sha256Hex(sub.endpoint).slice(0, 28)}`;
+  const path = `users/${userId}/pushSubscriptions/${subId}`;
+  try {
+    await setDoc(doc(db, 'users', userId, 'pushSubscriptions', subId), {
+      subId,
+      ownerId: userId,
+      endpoint: sub.endpoint.slice(0, 2048),
+      p256dh: sub.keys.p256dh.slice(0, 512),
+      auth: sub.keys.auth.slice(0, 256),
+      platform: platform.slice(0, 32),
+      updatedAt: serverTimestamp(),
+    });
+    return { ok: true, subId };
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    console.warn('saveUserPushSubscription warning:', path, msg);
+    return { ok: false, subId: '', error: msg };
+  }
+}
+
+export async function fetchUserPushSubscriptions(
+  userId: string
+): Promise<SavedPushSubscriptionDoc[]> {
+  if (!userId || userId === AI_FRIEND_USER_ID) return [];
+  try {
+    const q = query(
+      collection(db, 'users', userId, 'pushSubscriptions'),
+      where('ownerId', '==', userId),
+      limit(15)
+    );
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d): SavedPushSubscriptionDoc | null => {
+        const data = d.data();
+        const endpoint = typeof data.endpoint === 'string' ? data.endpoint : '';
+        const p256dh = typeof data.p256dh === 'string' ? data.p256dh : '';
+        const auth = typeof data.auth === 'string' ? data.auth : '';
+        if (!endpoint.startsWith('https://') || !p256dh || !auth) return null;
+        return {
+          subId: typeof data.subId === 'string' ? data.subId : d.id,
+          ownerId: typeof data.ownerId === 'string' ? data.ownerId : userId,
+          endpoint,
+          expirationTime: null,
+          keys: { p256dh, auth },
+        };
+      })
+      .filter((item): item is SavedPushSubscriptionDoc => item !== null);
+  } catch {
+    return [];
+  }
+}
+
+export async function deleteUserPushSubscription(
+  userId: string,
+  subId: string
+): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'users', userId, 'pushSubscriptions', subId));
+  } catch {
+    // Non-fatal cleanup
+  }
+}
+
+export async function dispatchWebPushForRoomMessage(params: {
+  roomDocId: string;
+  roomName: string;
+  myUserId: string;
+  senderName: string;
+  body: string;
+}): Promise<void> {
+  try {
+    if (isKeepMemoRoom(params.roomDocId, params.myUserId)) return;
+    const roomSnap = await getDoc(doc(db, 'rooms', params.roomDocId));
+    if (!roomSnap.exists()) return;
+    const data = roomSnap.data();
+    const roomType: 'passphrase' | 'dm' | 'group' =
+      data.type === 'dm' || data.type === 'group' ? data.type : 'passphrase';
+    const rawMembers = Array.isArray(data.memberIds)
+      ? data.memberIds.filter((v): v is string => typeof v === 'string')
+      : [];
+    const recipientIds = rawMembers.filter(
+      (uid) => uid !== params.myUserId && uid !== AI_FRIEND_USER_ID && isValidEntityId(uid)
+    );
+    if (recipientIds.length === 0) return;
+
+    const allSubs: SavedPushSubscriptionDoc[] = [];
+    await Promise.all(
+      recipientIds.slice(0, 20).map(async (uid) => {
+        const subs = await fetchUserPushSubscriptions(uid);
+        allSubs.push(...subs);
+      })
+    );
+    if (allSubs.length === 0) return;
+
+    const title =
+      roomType === 'dm'
+        ? params.senderName
+        : `${sanitizeRoomName(typeof data.name === 'string' ? data.name : params.roomName) || DEFAULT_ROOM_NAME} (${params.senderName})`;
+
+    const result = await sendPushToSubscriptions({
+      subscriptions: allSubs.map(({ endpoint, expirationTime, keys }) => ({
+        endpoint,
+        expirationTime,
+        keys,
+      })),
+      title,
+      body: params.body.slice(0, 140),
+      roomId: params.roomDocId,
+      roomName:
+        roomType === 'dm'
+          ? params.senderName
+          : sanitizeRoomName(typeof data.name === 'string' ? data.name : params.roomName),
+      roomType,
+      badgeMode: 'increment',
+      badgeCount: 1,
+      tag: `room_${params.roomDocId}`,
+    });
+
+    if (result.expiredEndpoints.length > 0) {
+      await Promise.all(
+        allSubs
+          .filter((s) => result.expiredEndpoints.includes(s.endpoint))
+          .map((s) => deleteUserPushSubscription(s.ownerId, s.subId))
+      );
+    }
+  } catch {
+    // Web Push dispatch is best-effort and must never fail message send
+  }
+}
+
