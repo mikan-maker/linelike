@@ -3,6 +3,8 @@ import { Check, Copy } from 'lucide-react';
 import {
   DEFAULT_OWNER_TITLE,
   getOwnerStyleConfig,
+  VIP_BADGE_LABEL,
+  VIP_STYLE_CONFIG,
   type OwnerStyleId,
 } from '../utils/chatLogic';
 
@@ -23,7 +25,7 @@ export function OwnerBadgeChip({
   return (
     <span
       data-testid="owner-badge-chip"
-      className={`inline-flex items-center gap-0.5 rounded-md font-extrabold tracking-wide shrink-0 leading-none select-none ${cfg.badgeClass} ${
+      className={`inline-flex items-center gap-0.5 rounded-md font-black tracking-wider shrink-0 leading-none select-none ${cfg.badgeClass} ${
         compact ? 'px-1.5 py-0.5 text-[9px]' : 'px-2 py-0.5 text-[10px]'
       }`}
     >
@@ -33,9 +35,28 @@ export function OwnerBadgeChip({
   );
 }
 
+interface VipBadgeChipProps {
+  compact?: boolean;
+}
+
+export function VipBadgeChip({ compact = false }: VipBadgeChipProps) {
+  return (
+    <span
+      data-testid="vip-badge-chip"
+      className={`inline-flex items-center gap-0.5 rounded-md font-extrabold tracking-wider shrink-0 leading-none select-none ${VIP_STYLE_CONFIG.badgeClass} ${
+        compact ? 'px-1.5 py-0.5 text-[9px]' : 'px-2 py-0.5 text-[10px]'
+      }`}
+    >
+      <span aria-hidden="true">{VIP_STYLE_CONFIG.icon}</span>
+      <span>{VIP_BADGE_LABEL}</span>
+    </span>
+  );
+}
+
 interface OwnerNameProps {
   name: string;
   isOwner?: boolean;
+  isVip?: boolean;
   ownerStyle?: OwnerStyleId;
   ownerTitle?: string;
   onDarkBg?: boolean;
@@ -46,28 +67,45 @@ interface OwnerNameProps {
 export function OwnerName({
   name,
   isOwner = false,
+  isVip = false,
   ownerStyle,
   ownerTitle,
   onDarkBg = false,
   compactBadge = false,
   className = '',
 }: OwnerNameProps) {
-  if (!isOwner) {
-    return <span className={`truncate ${className}`}>{name}</span>;
-  }
-  const cfg = getOwnerStyleConfig(ownerStyle);
-
-  return (
-    <span className="inline-flex items-center gap-1.5 min-w-0 max-w-full">
-      <span
-        data-testid="owner-luxury-name"
-        className={`truncate ${onDarkBg ? cfg.nameOnDarkClass : cfg.nameClass} ${className}`}
-      >
-        {name}
+  if (isOwner) {
+    const cfg = getOwnerStyleConfig(ownerStyle);
+    return (
+      <span className="inline-flex items-center gap-1.5 min-w-0 max-w-full">
+        <span
+          data-testid="owner-luxury-name"
+          className={`truncate ${onDarkBg ? cfg.nameOnDarkClass : cfg.nameClass} ${className}`}
+        >
+          {name}
+        </span>
+        <OwnerBadgeChip ownerStyle={ownerStyle} ownerTitle={ownerTitle} compact={compactBadge} />
       </span>
-      <OwnerBadgeChip ownerStyle={ownerStyle} ownerTitle={ownerTitle} compact={compactBadge} />
-    </span>
-  );
+    );
+  }
+
+  if (isVip) {
+    return (
+      <span className="inline-flex items-center gap-1.5 min-w-0 max-w-full">
+        <span
+          data-testid="vip-luxury-name"
+          className={`truncate ${
+            onDarkBg ? VIP_STYLE_CONFIG.nameOnDarkClass : VIP_STYLE_CONFIG.nameClass
+          } ${className}`}
+        >
+          {name}
+        </span>
+        <VipBadgeChip compact={compactBadge} />
+      </span>
+    );
+  }
+
+  return <span className={`truncate ${className}`}>{name}</span>;
 }
 
 interface OwnerIdChipProps {

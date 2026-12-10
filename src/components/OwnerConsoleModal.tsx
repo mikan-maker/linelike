@@ -60,6 +60,7 @@ interface OwnerConsoleModalProps {
   profile: ChatUserProfile;
   ownerPrefs: OwnerPreferences;
   friends: FriendEntry[];
+  allUsers?: ChatUserProfile[];
   rooms: RoomSummary[];
   activeRoom: { roomId: string; name: string; type: 'passphrase' | 'dm' | 'group' } | null;
   activeRoomSummary?: RoomSummary | null;
@@ -93,6 +94,7 @@ export function OwnerConsoleModal({
   profile,
   ownerPrefs,
   friends,
+  allUsers = [],
   rooms,
   activeRoom,
   activeRoomSummary = null,
@@ -213,11 +215,13 @@ export function OwnerConsoleModal({
         activeRoomMessages,
         fetchedProfiles,
         roomPresence: activeRoomPresence,
+        allUsers,
         nowMs,
       }),
     [
       activeRoomMessages,
       activeRoomPresence,
+      allUsers,
       fetchedProfiles,
       friends,
       nowMs,
@@ -465,6 +469,7 @@ export function OwnerConsoleModal({
               avatarUrl={u.avatarUrl}
               size="md"
               isOwner={u.isOwner}
+              isVip={u.isVip}
               ownerStyle={u.ownerStyle}
             />
             {u.isOnlineInRoom && (
@@ -479,6 +484,7 @@ export function OwnerConsoleModal({
               <OwnerName
                 name={u.nickname}
                 isOwner={u.isOwner}
+                isVip={u.isVip}
                 ownerStyle={u.ownerStyle}
                 ownerTitle={u.ownerTitle}
                 compactBadge
@@ -600,7 +606,7 @@ export function OwnerConsoleModal({
         className="w-full max-w-2xl h-[90dvh] sm:h-auto sm:max-h-[86vh] bg-slate-50 rounded-t-3xl sm:rounded-3xl shadow-2xl border border-amber-300/50 flex flex-col overflow-hidden"
       >
         {/* Luxury Owner Console Header */}
-        <header className="shrink-0 bg-gradient-to-r from-slate-900 via-slate-800 to-amber-950 text-white px-5 py-4 flex items-center justify-between gap-3 border-b border-amber-400/30">
+        <header className="shrink-0 bg-gradient-to-r from-slate-950 via-slate-900 to-amber-950 text-white px-5 py-4 flex items-center justify-between gap-3 border-b border-amber-400/50 shadow-lg">
           <div className="flex items-center gap-3 min-w-0">
             <Avatar
               name={profile.nickname}
@@ -792,6 +798,7 @@ export function OwnerConsoleModal({
                       statusMessage: lookupResult.statusMessage,
                       source: 'room',
                       isOwner: Boolean(lookupResult.isOwner),
+                      isVip: Boolean(lookupResult.isVip),
                       ownerStyle: lookupResult.ownerStyle,
                       ownerTitle: lookupResult.ownerTitle,
                       roomIds: [deriveDmRoomId(profile.userId, lookupResult.userId)],

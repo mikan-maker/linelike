@@ -29,6 +29,9 @@
         "isOwner": {
           "type": "boolean"
         },
+        "isVip": {
+          "type": "boolean"
+        },
         "ownerStyle": {
           "type": "string",
           "minLength": 0,
@@ -86,6 +89,9 @@
           "maxLength": 180000
         },
         "isOwner": {
+          "type": "boolean"
+        },
+        "isVip": {
           "type": "boolean"
         },
         "ownerStyle": {
@@ -356,6 +362,9 @@
         "senderIsOwner": {
           "type": "boolean"
         },
+        "senderIsVip": {
+          "type": "boolean"
+        },
         "senderOwnerStyle": {
           "type": "string",
           "minLength": 0,
@@ -601,6 +610,7 @@
         "nickname": { "type": "string", "minLength": 1, "maxLength": 40 },
         "avatarUrl": { "type": "string", "minLength": 0, "maxLength": 180000 },
         "isOwner": { "type": "boolean" },
+        "isVip": { "type": "boolean" },
         "ownerStyle": { "type": "string", "minLength": 0, "maxLength": 32 },
         "ownerTitle": { "type": "string", "minLength": 0, "maxLength": 24 },
         "ownerEpoch": { "type": "number" },

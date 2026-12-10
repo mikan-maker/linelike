@@ -82,6 +82,7 @@ function buildOwnerProfileFields(profile: ChatUserProfile) {
   const effectiveOwner = isEffectiveOwner(profile.isOwner, profile.ownerEpoch);
   return {
     isOwner: effectiveOwner,
+    isVip: Boolean(profile.isVip),
     ownerStyle: isValidOwnerStyle(profile.ownerStyle) ? profile.ownerStyle : DEFAULT_OWNER_STYLE,
     ownerTitle:
       sanitizeOwnerTitle(profile.ownerTitle || DEFAULT_OWNER_TITLE) || DEFAULT_OWNER_TITLE,
@@ -93,12 +94,32 @@ function buildOwnerSenderFields(profile: ChatUserProfile) {
   const effectiveOwner = isEffectiveOwner(profile.isOwner, profile.ownerEpoch);
   return {
     senderIsOwner: effectiveOwner,
+    senderIsVip: Boolean(profile.isVip),
     senderOwnerStyle: isValidOwnerStyle(profile.ownerStyle)
       ? profile.ownerStyle
       : DEFAULT_OWNER_STYLE,
     senderOwnerTitle:
       sanitizeOwnerTitle(profile.ownerTitle || DEFAULT_OWNER_TITLE) || DEFAULT_OWNER_TITLE,
     senderOwnerEpoch: CURRENT_OWNER_EPOCH,
+  };
+}
+
+function parseUserProfileDoc(id: string, data: Record<string, unknown>): ChatUserProfile {
+  const effectiveOwner = isEffectiveOwner(data.isOwner, data.ownerEpoch);
+  return {
+    userId: typeof data.userId === 'string' ? data.userId : id,
+    nickname: typeof data.nickname === 'string' ? data.nickname : 'ゲスト',
+    statusMessage: typeof data.statusMessage === 'string' ? data.statusMessage : '',
+    avatarUrl: typeof data.avatarUrl === 'string' ? data.avatarUrl : '',
+    isOwner: effectiveOwner,
+    isVip: data.isVip === true,
+    ownerStyle: isValidOwnerStyle(data.ownerStyle) ? data.ownerStyle : DEFAULT_OWNER_STYLE,
+    ownerTitle:
+      typeof data.ownerTitle === 'string' && data.ownerTitle.trim()
+        ? sanitizeOwnerTitle(data.ownerTitle)
+        : DEFAULT_OWNER_TITLE,
+    ownerEpoch: effectiveOwner ? CURRENT_OWNER_EPOCH : undefined,
+    updatedAtMs: toMillis(data.updatedAt),
   };
 }
 
@@ -138,24 +159,36 @@ export async function fetchUserProfileById(userId: string): Promise<ChatUserProf
   try {
     const snap = await getDoc(doc(db, 'users', cleanId));
     if (!snap.exists()) return null;
-    const data = snap.data();
-    const effectiveOwner = isEffectiveOwner(data.isOwner, data.ownerEpoch);
-    return {
-      userId: typeof data.userId === 'string' ? data.userId : cleanId,
-      nickname: typeof data.nickname === 'string' ? data.nickname : 'ゲスト',
-      statusMessage: typeof data.statusMessage === 'string' ? data.statusMessage : '',
-      avatarUrl: typeof data.avatarUrl === 'string' ? data.avatarUrl : '',
-      isOwner: effectiveOwner,
-      ownerStyle: isValidOwnerStyle(data.ownerStyle) ? data.ownerStyle : DEFAULT_OWNER_STYLE,
-      ownerTitle:
-        typeof data.ownerTitle === 'string' && data.ownerTitle.trim()
-          ? sanitizeOwnerTitle(data.ownerTitle)
-          : DEFAULT_OWNER_TITLE,
-      ownerEpoch: effectiveOwner ? CURRENT_OWNER_EPOCH : undefined,
-    };
+    return parseUserProfileDoc(cleanId, snap.data());
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, path);
   }
+}
+
+export function subscribeToAllRegisteredUsers(
+  onUsers: (users: ChatUserProfile[]) => void,
+  onError?: (err: Error) => void,
+  limitCount: number = 250
+): Unsubscribe {
+  const path = 'users';
+  const q = query(
+    collection(db, 'users'),
+    where('userId', '>=', ''),
+    limit(Math.max(10, Math.min(300, limitCount)))
+  );
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const list = snapshot.docs.map((d) => parseUserProfileDoc(d.id, d.data()));
+      list.sort((a, b) => (b.updatedAtMs ?? 0) - (a.updatedAtMs ?? 0));
+      onUsers(list);
+    },
+    (error) => {
+      console.warn('Global user directory sync warning:', path, error);
+      onError?.(error instanceof Error ? error : new Error(String(error)));
+    }
+  );
 }
 
 export async function fetchMultipleUserProfiles(
@@ -322,6 +355,7 @@ export function subscribeToFriends(
           statusMessage: typeof data.statusMessage === 'string' ? data.statusMessage : '',
           avatarUrl: typeof data.avatarUrl === 'string' ? data.avatarUrl : '',
           isOwner: effectiveOwner,
+          isVip: data.isVip === true,
           ownerStyle: isValidOwnerStyle(data.ownerStyle) ? data.ownerStyle : DEFAULT_OWNER_STYLE,
           ownerTitle:
             typeof data.ownerTitle === 'string' && data.ownerTitle.trim()
@@ -695,6 +729,7 @@ export function subscribeToRoomMessages(
           senderAvatarUrl:
             typeof data.senderAvatarUrl === 'string' ? data.senderAvatarUrl : '',
           senderIsOwner: effectiveSenderOwner,
+          senderIsVip: data.senderIsVip === true,
           senderOwnerStyle: isValidOwnerStyle(data.senderOwnerStyle)
             ? data.senderOwnerStyle
             : DEFAULT_OWNER_STYLE,
@@ -1880,6 +1915,39 @@ export async function deleteRoomNote(roomDocId: string, noteId: string): Promise
   }
 }
 
+export async function appendTodoItemToRoomNoteOrCreate(params: {
+  roomDocId: string;
+  roomName: string;
+  authorProfile: ChatUserProfile;
+  todoText: string;
+  latestNote?: RoomNote | null;
+}): Promise<void> {
+  const cleanItem = `[ ] ${params.todoText.replace(/\s+/g, ' ').trim().slice(0, 114)}`;
+  if (!cleanItem || cleanItem === '[ ] ') return;
+
+  if (params.latestNote && params.latestNote.checklist.length < 25) {
+    const path = `rooms/${params.roomDocId}/notes/${params.latestNote.noteId}`;
+    try {
+      await updateDoc(doc(db, 'rooms', params.roomDocId, 'notes', params.latestNote.noteId), {
+        checklist: [...params.latestNote.checklist, cleanItem],
+        updatedAt: serverTimestamp(),
+      });
+      return;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, path);
+    }
+  }
+
+  await createRoomNote({
+    roomDocId: params.roomDocId,
+    roomName: params.roomName,
+    authorProfile: params.authorProfile,
+    title: 'トークからのToDo',
+    body: '',
+    checklist: [cleanItem],
+  });
+}
+
 // --- Forward Message to Another Room ---
 
 export async function forwardMessageToRoom(params: {
@@ -2252,6 +2320,7 @@ export async function upsertRoomPresence(params: {
       nickname: sanitizeNickname(profile.nickname) || 'ゲスト',
       avatarUrl: profile.avatarUrl.slice(0, 180000),
       isOwner: ownerFields.isOwner,
+      isVip: ownerFields.isVip,
       ownerStyle: ownerFields.ownerStyle,
       ownerTitle: ownerFields.ownerTitle,
       ownerEpoch: ownerFields.ownerEpoch,
@@ -2293,6 +2362,7 @@ export function subscribeToRoomPresence(
           nickname: typeof data.nickname === 'string' ? data.nickname : 'ゲスト',
           avatarUrl: typeof data.avatarUrl === 'string' ? data.avatarUrl : '',
           isOwner: effectiveOwner,
+          isVip: data.isVip === true,
           ownerStyle: isValidOwnerStyle(data.ownerStyle) ? data.ownerStyle : DEFAULT_OWNER_STYLE,
           ownerTitle:
             typeof data.ownerTitle === 'string' && data.ownerTitle.trim()

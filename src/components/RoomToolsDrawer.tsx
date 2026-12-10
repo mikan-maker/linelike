@@ -1,10 +1,12 @@
 import { useMemo, useState, type FormEvent } from 'react';
 import {
+  Activity,
   BarChart3,
   Bell,
   BellOff,
   Check,
   CheckSquare,
+  Dices,
   Download,
   ExternalLink,
   FolderOpen,
@@ -16,6 +18,8 @@ import {
   Mic,
   Palette,
   Plus,
+  Send,
+  Smile,
   Sparkles,
   Square,
   StickyNote,
@@ -24,10 +28,12 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import { StickerArt } from '../data/stickers';
 import { summarizeRoomMessages } from '../services/aiService';
 import {
   CHAT_WALLPAPERS,
   computePollResults,
+  computeRoomStats,
   extractUrls,
   formatCallDuration,
   formatChecklistLine,
@@ -36,11 +42,13 @@ import {
   parseChecklistLine,
   parseLinkCardInfo,
   parseVoteIndices,
+  spinRouletteChoice,
   type ChatMessage,
   type ChatWallpaperId,
   type FriendEntry,
   type RoomNote,
   type RoomPoll,
+  type RoomPresenceEntry,
 } from '../utils/chatLogic';
 
 export type RoomToolsTab = 'polls' | 'notes' | 'album' | 'settings';
@@ -51,6 +59,7 @@ interface RoomToolsDrawerProps {
   roomName: string;
   roomType?: 'passphrase' | 'dm' | 'group';
   roomMemberIds?: string[];
+  roomPresence?: RoomPresenceEntry[];
   friends?: FriendEntry[];
   friendAliases?: Record<string, string>;
   myUserId: string;
@@ -60,6 +69,7 @@ interface RoomToolsDrawerProps {
   wallpaperId: ChatWallpaperId;
   isMuted: boolean;
   onClose: () => void;
+  onSendTextDirect?: (text: string) => Promise<void>;
   onCreatePoll: (params: {
     question: string;
     options: string[];
@@ -91,6 +101,7 @@ export function RoomToolsDrawer({
   roomName,
   roomType = 'dm',
   roomMemberIds = [],
+  roomPresence = [],
   friends = [],
   friendAliases = {},
   myUserId,
@@ -100,6 +111,7 @@ export function RoomToolsDrawer({
   wallpaperId,
   isMuted,
   onClose,
+  onSendTextDirect,
   onCreatePoll,
   onVotePoll,
   onClosePoll,
@@ -153,11 +165,23 @@ export function RoomToolsDrawer({
   const [noteSubmitting, setNoteSubmitting] = useState(false);
   const [noteError, setNoteError] = useState<string | null>(null);
 
+  // Roulette State
+  const [rouletteInput, setRouletteInput] = useState('ラーメン, 焼肉, 寿司, カレー');
+  const [rouletteResult, setRouletteResult] = useState<{
+    winner: string;
+    total: number;
+  } | null>(null);
+
   // Album Filter
-  const [albumSection, setAlbumSection] = useState<'images' | 'voice' | 'links'>('images');
+  const [albumSection, setAlbumSection] = useState<'images' | 'stickers' | 'voice' | 'links'>('images');
 
   const imageMessages = useMemo(
     () => messages.filter((m) => m.type === 'image' && m.imageUrl).slice().reverse(),
+    [messages]
+  );
+
+  const stickerMessages = useMemo(
+    () => messages.filter((m) => m.type === 'sticker' && m.stickerId).slice().reverse(),
     [messages]
   );
 
@@ -165,6 +189,8 @@ export function RoomToolsDrawer({
     () => messages.filter((m) => m.type === 'voice' && m.audioUrl).slice().reverse(),
     [messages]
   );
+
+  const roomStats = useMemo(() => computeRoomStats(messages), [messages]);
 
   const linkItems = useMemo(() => {
     const items: Array<{
@@ -776,11 +802,11 @@ export function RoomToolsDrawer({
           {/* TAB 3: ALBUM / MEDIA / LINKS */}
           {activeTab === 'album' && (
             <div className="space-y-3">
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1.5 overflow-x-auto chat-scroll pb-0.5">
                 <button
                   type="button"
                   onClick={() => setAlbumSection('images')}
-                  className={`min-h-[32px] px-3 rounded-full text-xs font-semibold flex items-center gap-1 cursor-pointer ${
+                  className={`min-h-[32px] px-3 rounded-full text-xs font-semibold flex items-center gap-1 shrink-0 cursor-pointer ${
                     albumSection === 'images'
                       ? 'bg-slate-900 text-white'
                       : 'bg-white border border-slate-200 text-slate-600'
@@ -791,8 +817,20 @@ export function RoomToolsDrawer({
                 </button>
                 <button
                   type="button"
+                  onClick={() => setAlbumSection('stickers')}
+                  className={`min-h-[32px] px-3 rounded-full text-xs font-semibold flex items-center gap-1 shrink-0 cursor-pointer ${
+                    albumSection === 'stickers'
+                      ? 'bg-slate-900 text-white'
+                      : 'bg-white border border-slate-200 text-slate-600'
+                  }`}
+                >
+                  <Smile className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>スタンプ ({stickerMessages.length})</span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => setAlbumSection('voice')}
-                  className={`min-h-[32px] px-3 rounded-full text-xs font-semibold flex items-center gap-1 cursor-pointer ${
+                  className={`min-h-[32px] px-3 rounded-full text-xs font-semibold flex items-center gap-1 shrink-0 cursor-pointer ${
                     albumSection === 'voice'
                       ? 'bg-slate-900 text-white'
                       : 'bg-white border border-slate-200 text-slate-600'
@@ -804,7 +842,7 @@ export function RoomToolsDrawer({
                 <button
                   type="button"
                   onClick={() => setAlbumSection('links')}
-                  className={`min-h-[32px] px-3 rounded-full text-xs font-semibold flex items-center gap-1 cursor-pointer ${
+                  className={`min-h-[32px] px-3 rounded-full text-xs font-semibold flex items-center gap-1 shrink-0 cursor-pointer ${
                     albumSection === 'links'
                       ? 'bg-slate-900 text-white'
                       : 'bg-white border border-slate-200 text-slate-600'
@@ -836,8 +874,36 @@ export function RoomToolsDrawer({
                         <img
                           src={msg.imageUrl}
                           alt={`${msg.senderName}の画像`}
+                          referrerPolicy="no-referrer"
                           className="w-full h-full object-cover"
                         />
+                      </button>
+                    ))}
+                  </div>
+                ))}
+
+              {albumSection === 'stickers' &&
+                (stickerMessages.length === 0 ? (
+                  <div className="bg-white border border-slate-200 rounded-2xl p-6 text-center text-xs text-slate-500">
+                    まだ送信されたスタンプはありません
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-3 gap-2">
+                    {stickerMessages.map((msg) => (
+                      <button
+                        key={msg.id}
+                        type="button"
+                        onClick={() => {
+                          onJumpToMessage(msg.id);
+                          onClose();
+                        }}
+                        aria-label={`${msg.senderName}のスタンプ位置へ移動`}
+                        className="rounded-xl border border-slate-200 bg-white hover:bg-slate-50 p-2 flex flex-col items-center gap-1 cursor-pointer"
+                      >
+                        <StickerArt stickerId={msg.stickerId} size={64} />
+                        <span className="text-[10px] text-slate-500 truncate w-full text-center">
+                          {msg.senderName}
+                        </span>
                       </button>
                     ))}
                   </div>
@@ -1156,6 +1222,140 @@ export function RoomToolsDrawer({
                   </span>
                   <span className="text-[11px] text-slate-400">{messages.length}件</span>
                 </button>
+              </div>
+
+              {/* Feature #12: Fair Roulette Widget */}
+              <div
+                data-testid="room-roulette-card"
+                className="bg-white border border-slate-200 rounded-2xl p-3.5 space-y-2.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Dices className="w-4 h-4 text-purple-600" aria-hidden="true" />
+                    <h3 className="text-xs font-bold text-slate-800">フェア抽選・ルーレット</h3>
+                  </div>
+                  {roomPresence.length >= 2 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const names = Array.from(
+                          new Set(roomPresence.map((p) => p.nickname).filter(Boolean))
+                        );
+                        if (names.length >= 2) {
+                          setRouletteInput(names.join(', '));
+                        }
+                      }}
+                      className="text-[11px] font-semibold text-purple-700 hover:underline cursor-pointer"
+                    >
+                      入室メンバーを読み込む
+                    </button>
+                  )}
+                </div>
+                <textarea
+                  rows={2}
+                  value={rouletteInput}
+                  onChange={(e) => setRouletteInput(e.target.value)}
+                  placeholder="候補をカンマまたは改行区切りで入力..."
+                  aria-label="ルーレット候補"
+                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs text-slate-900 focus:outline-none focus:border-purple-500"
+                />
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const items = rouletteInput
+                        .split(/[\n,、]+/)
+                        .map((s) => s.trim())
+                        .filter(Boolean);
+                      const picked = spinRouletteChoice(items);
+                      if (picked) {
+                        setRouletteResult({ winner: picked.winner, total: picked.total });
+                      }
+                    }}
+                    className="flex-1 min-h-[36px] rounded-xl bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <Dices className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>ルーレットを回す</span>
+                  </button>
+                  {rouletteResult && onSendTextDirect && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void onSendTextDirect(
+                          `🎯 ルーレット抽選（${rouletteResult.total}候補）→ **${rouletteResult.winner}** が選ばれました！`
+                        );
+                        onClose();
+                      }}
+                      className="min-h-[36px] px-3 rounded-xl bg-[#06C755] hover:bg-[#05b34c] text-white text-xs font-bold flex items-center gap-1 cursor-pointer shrink-0"
+                    >
+                      <Send className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>結果を送信</span>
+                    </button>
+                  )}
+                </div>
+                {rouletteResult && (
+                  <div className="rounded-xl bg-purple-50 border border-purple-200 px-3 py-2 text-xs font-bold text-purple-900">
+                    🎯 当選結果: {rouletteResult.winner} （全{rouletteResult.total}候補）
+                  </div>
+                )}
+              </div>
+
+              {/* Feature #17: Room Analytics Dashboard */}
+              <div
+                data-testid="room-stats-card"
+                className="bg-white border border-slate-200 rounded-2xl p-3.5 space-y-3"
+              >
+                <div className="flex items-center gap-2">
+                  <Activity className="w-4 h-4 text-[#0284C7]" aria-hidden="true" />
+                  <h3 className="text-xs font-bold text-slate-800">トーク統計ダッシュボード</h3>
+                </div>
+                <div className="grid grid-cols-3 gap-2 text-center">
+                  <div className="rounded-xl bg-slate-50 border border-slate-200/70 p-2">
+                    <p className="text-base font-extrabold text-slate-900 tabular-nums">
+                      {roomStats.totalMessages}
+                    </p>
+                    <p className="text-[10px] text-slate-500">総メッセージ</p>
+                  </div>
+                  <div className="rounded-xl bg-slate-50 border border-slate-200/70 p-2">
+                    <p className="text-base font-extrabold text-[#059642] tabular-nums">
+                      {roomStats.reactionCount}
+                    </p>
+                    <p className="text-[10px] text-slate-500">リアクション</p>
+                  </div>
+                  <div className="rounded-xl bg-slate-50 border border-slate-200/70 p-2">
+                    <p className="text-base font-extrabold text-sky-600 tabular-nums">
+                      {roomStats.activeSendersCount}
+                    </p>
+                    <p className="text-[10px] text-slate-500">参加発言者</p>
+                  </div>
+                </div>
+                <p className="text-[11px] text-slate-500 tabular-nums">
+                  テキスト {roomStats.textCount} · 画像 {roomStats.imageCount} · スタンプ{' '}
+                  {roomStats.stickerCount} · ボイス {roomStats.voiceCount}
+                </p>
+                {roomStats.topSpeakers.length > 0 && (
+                  <div className="space-y-1.5 pt-1 border-t border-slate-100">
+                    <p className="text-[10px] font-bold text-slate-500">発言ランキング Top5</p>
+                    {roomStats.topSpeakers.map((sp, i) => (
+                      <div key={sp.senderId} className="space-y-0.5">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="font-semibold text-slate-800 truncate">
+                            {i + 1}. {sp.senderName}
+                          </span>
+                          <span className="text-slate-500 tabular-nums shrink-0">
+                            {sp.count}件 ({sp.percent}%)
+                          </span>
+                        </div>
+                        <div className="h-1.5 rounded-full bg-slate-100 overflow-hidden">
+                          <div
+                            className="h-full rounded-full bg-gradient-to-r from-[#06C755] to-[#0284C7]"
+                            style={{ width: `${Math.max(4, sp.percent)}%` }}
+                          />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
           )}

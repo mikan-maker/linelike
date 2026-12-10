@@ -4,9 +4,11 @@ import {
   ArrowDown,
   BarChart3,
   Bookmark,
+  CheckSquare,
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  Copy,
   Loader2,
   Lock,
   MessageSquareText,
@@ -14,6 +16,7 @@ import {
   Search,
   ShieldAlert,
   Sparkles,
+  Trash2,
   X,
 } from 'lucide-react';
 import {
@@ -29,6 +32,7 @@ import {
 } from '../services/callService';
 import {
   addMembersToGroupRoom,
+  appendTodoItemToRoomNoteOrCreate,
   closeRoomPoll,
   createRoomNote,
   createRoomPoll,
@@ -70,6 +74,7 @@ import {
   deriveDmRoomId,
   evaluateImageSendRate,
   evaluateSlowModeRemainingSec,
+  executeSlashCommand,
   findFirstUnreadMessageId,
   findMatchingMessageIds,
   formatBanRemaining,
@@ -81,6 +86,7 @@ import {
   isKeepMemoRoom,
   isMessageBookmarked,
   isMessageExpired,
+  isPresenceOnline,
   isSameDay,
   isUserBanActive,
   loadRecentImageSendTimestamps,
@@ -131,6 +137,7 @@ interface TalkRoomScreenProps {
   scheduledMessages: ScheduledMessage[];
   rooms: RoomSummary[];
   friends: FriendEntry[];
+  allUsers?: ChatUserProfile[];
   friendAliases?: Record<string, string>;
   mutedRoomIds: string[];
   bookmarkedMessages?: BookmarkedMessageItem[];
@@ -172,6 +179,7 @@ export function TalkRoomScreen({
   scheduledMessages,
   rooms,
   friends,
+  allUsers = [],
   friendAliases = {},
   mutedRoomIds,
   bookmarkedMessages = [],
@@ -231,6 +239,9 @@ export function TalkRoomScreen({
   const [isRoomToolsOpen, setIsRoomToolsOpen] = useState(false);
   const [roomToolsTab, setRoomToolsTab] = useState<RoomToolsTab>('polls');
   const [showScrollDown, setShowScrollDown] = useState(false);
+  const [unreadWhileScrolledCount, setUnreadWhileScrolledCount] = useState(0);
+  const [selectionMode, setSelectionMode] = useState(false);
+  const [selectedMessageIds, setSelectedMessageIds] = useState<Set<string>>(() => new Set());
   const [highlightedId, setHighlightedId] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -293,6 +304,9 @@ export function TalkRoomScreen({
     setIsStickerOpen(false);
     setIsRoomToolsOpen(false);
     setShowScrollDown(false);
+    setUnreadWhileScrolledCount(0);
+    setSelectionMode(false);
+    setSelectedMessageIds(new Set());
     setAiSmartReplies([]);
     setIsAiTyping(false);
     setRoomPresence([]);
@@ -466,6 +480,7 @@ export function TalkRoomScreen({
 
   // Auto-scroll to bottom & play receive sound on new incoming messages
   const scrollToBottom = useCallback((smooth = true) => {
+    setUnreadWhileScrolledCount(0);
     const container = scrollContainerRef.current;
     if (!container) return;
     container.scrollTo({
@@ -479,7 +494,14 @@ export function TalkRoomScreen({
   useEffect(() => {
     const prevCount = prevMessageCountRef.current;
     if (messages.length > prevCount) {
-      scrollToBottom(prevCount > 0);
+      if (prevCount === 0 || !showScrollDown) {
+        scrollToBottom(prevCount > 0);
+      } else {
+        const added = messages.slice(prevCount).filter((m) => m.senderId !== profile.userId);
+        if (added.length > 0) {
+          setUnreadWhileScrolledCount((c) => c + added.length);
+        }
+      }
       if (prevCount > 0) {
         const latest = messages[messages.length - 1];
         if (latest && latest.senderId !== profile.userId && !isMuted) {
@@ -526,6 +548,7 @@ export function TalkRoomScreen({
     roomName,
     roomType,
     scrollToBottom,
+    showScrollDown,
   ]);
 
   // Stealth-aware Read Receipt Synchronization
@@ -908,14 +931,28 @@ export function TalkRoomScreen({
     return true;
   };
 
-  const handleSendText = async (text: string) => {
+  const handleSendText = async (rawText: string) => {
     if (!assertCanCompose()) return;
+    let textToSend = rawText;
+    if (rawText.trim().startsWith('/')) {
+      const cmdRes = executeSlashCommand(rawText);
+      if (cmdRes.handled) {
+        if (cmdRes.error) {
+          showToast(cmdRes.error);
+          return;
+        }
+        if (cmdRes.outputText) {
+          textToSend = cmdRes.outputText;
+        }
+      }
+    }
+
     try {
       await sendTextMessage({
         roomDocId: roomId,
         roomName,
         senderProfile: profile,
-        text,
+        text: textToSend,
         replyTo: replyingTo,
         ttlSeconds: disappearingTtlSec,
       });
@@ -933,7 +970,7 @@ export function TalkRoomScreen({
               m.text ||
               (m.type === 'image' ? '[画像]' : m.type === 'sticker' ? '[スタンプ]' : '[音声]'),
           }));
-          const aiReplyText = await generateAiChatResponse(text, history);
+          const aiReplyText = await generateAiChatResponse(textToSend, history);
           await sendTextMessage({
             roomDocId: roomId,
             roomName: AI_FRIEND_PROFILE.nickname,
@@ -1148,6 +1185,33 @@ export function TalkRoomScreen({
     setIsRoomToolsOpen(true);
   };
 
+  const handleToggleSelectMessage = useCallback((msg: ChatMessage) => {
+    setSelectedMessageIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(msg.id)) next.delete(msg.id);
+      else next.add(msg.id);
+      return next;
+    });
+  }, []);
+
+  const handleAddToTodoNote = async (msg: ChatMessage) => {
+    setSelectedMessage(null);
+    const todoText = getMessagePreviewText(msg);
+    if (!todoText) return;
+    try {
+      await appendTodoItemToRoomNoteOrCreate({
+        roomDocId: roomId,
+        roomName: displayRoomName,
+        authorProfile: profile,
+        todoText,
+        latestNote: notes[0] ?? null,
+      });
+      showToast('共有ノートのToDoに追加しました');
+    } catch {
+      showToast('ToDoへの追加に失敗しました');
+    }
+  };
+
   const displayedMessages = useMemo(
     () => messages.filter((m) => !isMessageExpired(m, nowMs)),
     [messages, nowMs]
@@ -1230,6 +1294,7 @@ export function TalkRoomScreen({
       return {
         userId: AI_FRIEND_USER_ID,
         isOwner: false,
+        isVip: false,
         ownerStyle: undefined,
         ownerTitle: undefined,
       };
@@ -1248,20 +1313,27 @@ export function TalkRoomScreen({
       messages.find((m) => m.senderId !== profile.userId)?.senderId ||
       null;
     if (!peerId) return null;
+    const peerDirUser = allUsers.find((u) => u.userId === peerId);
     const latestPeerMsg = [...messages].reverse().find((m) => m.senderId === peerId);
     return {
       userId: peerId,
-      isOwner: Boolean(peerFriend?.isOwner || latestPeerMsg?.senderIsOwner),
-      ownerStyle: peerFriend?.ownerStyle ?? latestPeerMsg?.senderOwnerStyle,
-      ownerTitle: peerFriend?.ownerTitle ?? latestPeerMsg?.senderOwnerTitle,
+      isOwner: Boolean(peerFriend?.isOwner || peerDirUser?.isOwner || latestPeerMsg?.senderIsOwner),
+      isVip: Boolean(peerFriend?.isVip || peerDirUser?.isVip || latestPeerMsg?.senderIsVip),
+      ownerStyle: peerFriend?.ownerStyle ?? peerDirUser?.ownerStyle ?? latestPeerMsg?.senderOwnerStyle,
+      ownerTitle: peerFriend?.ownerTitle ?? peerDirUser?.ownerTitle ?? latestPeerMsg?.senderOwnerTitle,
     };
-  }, [friends, isAiFriendRoom, isKeepMemo, messages, profile.userId, roomId, roomMeta?.memberIds, roomType, rooms]);
+  }, [allUsers, friends, isAiFriendRoom, isKeepMemo, messages, profile.userId, roomId, roomMeta?.memberIds, roomType, rooms]);
 
   const knownUserNames = useMemo(() => {
     const map: Record<string, string> = {
       [profile.userId]: profile.nickname,
       [AI_FRIEND_USER_ID]: AI_FRIEND_PROFILE.nickname,
     };
+    for (const u of allUsers) {
+      if (u.userId && u.nickname) {
+        map[u.userId] = u.nickname;
+      }
+    }
     for (const f of friends) {
       map[f.friendId] = friendAliases[f.friendId] || f.nickname;
     }
@@ -1271,7 +1343,26 @@ export function TalkRoomScreen({
       }
     }
     return map;
-  }, [friendAliases, friends, messages, profile.nickname, profile.userId]);
+  }, [allUsers, friendAliases, friends, messages, profile.nickname, profile.userId]);
+
+  const mentionCandidates = useMemo(() => {
+    const discovered = collectDiscoveredUsers({
+      selfProfile: profile,
+      friends,
+      rooms: roomMeta ? [roomMeta] : rooms,
+      recentAccounts: [],
+      activeRoomMessages: messages,
+      roomPresence,
+      allUsers,
+      nowMs,
+    });
+    return discovered.filter((u) => u.userId !== profile.userId);
+  }, [allUsers, friends, messages, nowMs, profile, roomMeta, roomPresence, rooms]);
+
+  const onlineCount = useMemo(
+    () => roomPresence.filter((p) => isPresenceOnline(p, nowMs)).length,
+    [nowMs, roomPresence]
+  );
 
   const roomParticipantCount = useMemo(() => {
     const discovered = collectDiscoveredUsers({
@@ -1281,10 +1372,64 @@ export function TalkRoomScreen({
       recentAccounts: [],
       activeRoomMessages: messages,
       roomPresence,
+      allUsers,
       nowMs,
     });
     return discovered.filter((u) => u.userId !== AI_FRIEND_USER_ID).length;
-  }, [messages, nowMs, profile, roomMeta, roomPresence]);
+  }, [allUsers, messages, nowMs, profile, roomMeta, roomPresence]);
+
+  const selectedMessagesList = useMemo(
+    () => displayedMessages.filter((m) => selectedMessageIds.has(m.id)),
+    [displayedMessages, selectedMessageIds]
+  );
+
+  const handleBatchCopy = async () => {
+    if (selectedMessagesList.length === 0) return;
+    const text = selectedMessagesList
+      .map((m) => `[${m.senderName}] ${getMessagePreviewText(m)}`)
+      .join('\n');
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast(`${selectedMessagesList.length}件をコピーしました`);
+      setSelectionMode(false);
+      setSelectedMessageIds(new Set());
+    } catch {
+      showToast('コピーに失敗しました');
+    }
+  };
+
+  const handleBatchKeep = async () => {
+    if (!onSaveToKeepMemo || selectedMessagesList.length === 0) return;
+    for (const m of selectedMessagesList) {
+      await onSaveToKeepMemo(m);
+    }
+    showToast(`${selectedMessagesList.length}件をKeepメモに保存しました`);
+    setSelectionMode(false);
+    setSelectedMessageIds(new Set());
+  };
+
+  const handleBatchDelete = async () => {
+    const deletable = selectedMessagesList.filter(
+      (m) => m.senderId === profile.userId || viewerIsOwner
+    );
+    if (deletable.length === 0) {
+      showToast('削除できる自分のメッセージが選択されていません');
+      return;
+    }
+    setIsDeletingMessage(true);
+    try {
+      for (const m of deletable) {
+        await unsendMessage(roomId, m.id, m.imageUrl);
+      }
+      showToast(`${deletable.length}件のメッセージを削除しました`);
+      setSelectionMode(false);
+      setSelectedMessageIds(new Set());
+    } catch {
+      showToast('一部メッセージの削除に失敗しました');
+    } finally {
+      setIsDeletingMessage(false);
+    }
+  };
 
   return (
     <div
@@ -1305,10 +1450,12 @@ export function TalkRoomScreen({
         viewerIsOwner={viewerIsOwner}
         canViewUserIds={canViewUserIds}
         roomParticipantCount={roomParticipantCount}
+        onlineCount={onlineCount}
         isRoomLocked={Boolean(roomMeta?.isLocked)}
         slowModeSec={roomMeta?.slowModeSec ?? 0}
         dmPeerId={dmPeerInfo?.userId ?? null}
         dmPeerIsOwner={dmPeerInfo?.isOwner ?? false}
+        dmPeerIsVip={dmPeerInfo?.isVip ?? false}
         dmPeerOwnerStyle={dmPeerInfo?.ownerStyle}
         dmPeerOwnerTitle={dmPeerInfo?.ownerTitle}
         onOpenOwnerConsole={onOpenOwnerConsole}
@@ -1518,6 +1665,60 @@ export function TalkRoomScreen({
         </div>
       )}
 
+      {/* Multi-message Batch Selection Bar */}
+      {selectionMode && (
+        <div
+          data-testid="batch-selection-bar"
+          className="shrink-0 bg-slate-900 text-white px-3 py-2 border-b border-slate-800 flex items-center justify-between gap-2 z-20"
+        >
+          <span className="text-xs font-bold flex items-center gap-1.5 shrink-0">
+            <CheckSquare className="w-4 h-4 text-[#06C755]" aria-hidden="true" />
+            <span className="tabular-nums">選択中 {selectedMessageIds.size}件</span>
+          </span>
+          <div className="flex items-center gap-1.5 flex-wrap justify-end">
+            <button
+              type="button"
+              disabled={selectedMessageIds.size === 0}
+              onClick={() => void handleBatchCopy()}
+              className="min-h-[30px] px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-45 text-xs font-semibold flex items-center gap-1 cursor-pointer"
+            >
+              <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>コピー</span>
+            </button>
+            {!isKeepMemo && onSaveToKeepMemo && (
+              <button
+                type="button"
+                disabled={selectedMessageIds.size === 0}
+                onClick={() => void handleBatchKeep()}
+                className="min-h-[30px] px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-45 text-xs font-semibold flex items-center gap-1 cursor-pointer"
+              >
+                <Bookmark className="w-3.5 h-3.5 text-[#8DE055]" aria-hidden="true" />
+                <span>Keep</span>
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={selectedMessageIds.size === 0 || isDeletingMessage}
+              onClick={() => void handleBatchDelete()}
+              className="min-h-[30px] px-2.5 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-45 text-xs font-semibold flex items-center gap-1 cursor-pointer"
+            >
+              <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>削除</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSelectionMode(false);
+                setSelectedMessageIds(new Set());
+              }}
+              className="min-h-[30px] px-2.5 rounded-lg bg-white/15 hover:bg-white/25 text-xs font-semibold cursor-pointer"
+            >
+              完了
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Scrollable Talk Area */}
       <div className="relative flex-1 min-h-0 flex flex-col">
         <main
@@ -1525,9 +1726,15 @@ export function TalkRoomScreen({
           onScroll={(e) => {
             const el = e.currentTarget;
             const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-            setShowScrollDown(distanceFromBottom > 240);
+            const scrolledUp = distanceFromBottom > 240;
+            setShowScrollDown(scrolledUp);
+            if (!scrolledUp) {
+              setUnreadWhileScrolledCount(0);
+            }
           }}
-          className="flex-1 overflow-y-auto chat-scroll px-3 md:px-6 py-4 space-y-3"
+          className={`flex-1 overflow-y-auto chat-scroll px-3 md:px-6 py-4 ${
+            preferences.bubbleDensity === 'compact' ? 'space-y-1.5' : 'space-y-3'
+          }`}
           aria-label="トーク履歴"
         >
           {isLoadingMessages ? (
@@ -1634,6 +1841,9 @@ export function TalkRoomScreen({
                       myUserId={profile.userId}
                       nowMs={nowMs}
                       fontSize={preferences.fontSize}
+                      bubbleDensity={preferences.bubbleDensity}
+                      selectionMode={selectionMode}
+                      isSelected={selectedMessageIds.has(msg.id)}
                       searchHighlightQuery={isSearchOpen ? searchQuery : ''}
                       isHighlighted={highlightedId === msg.id || isMatchFocused}
                       isBookmarked={isMessageBookmarked(bookmarkedMessages, msg.id)}
@@ -1642,6 +1852,7 @@ export function TalkRoomScreen({
                       showInlineUserIds={showInlineUserIds}
                       darkTextOnBg={activeWallpaper.darkTextOnBg}
                       onSelectMessage={setSelectedMessage}
+                      onToggleSelect={handleToggleSelectMessage}
                       onToggleReaction={(m, emoji) => void handleToggleReaction(m, emoji)}
                       onJumpToReply={handleJumpToMessage}
                       onPreviewImage={setPreviewImageMessage}
@@ -1669,7 +1880,11 @@ export function TalkRoomScreen({
             className="absolute bottom-3 right-3 z-20 min-h-[36px] px-3 rounded-full bg-white/95 hover:bg-white text-slate-800 shadow-lg border border-slate-200 flex items-center gap-1 text-xs font-semibold cursor-pointer transition-all"
           >
             <ArrowDown className="w-3.5 h-3.5 text-[#06C755]" aria-hidden="true" />
-            <span>最新へ</span>
+            <span>
+              {unreadWhileScrolledCount > 0
+                ? `新着 ${unreadWhileScrolledCount}件`
+                : '最新へ'}
+            </span>
           </button>
         )}
       </div>
@@ -1728,6 +1943,7 @@ export function TalkRoomScreen({
         isUploadingVoice={isUploadingVoice}
         disappearingTtlSec={disappearingTtlSec}
         scheduledMessages={roomScheduledMessages}
+        mentionCandidates={mentionCandidates}
         enterToSend={preferences.enterToSend}
         stickerSuggestEnabled={preferences.stickerSuggestEnabled}
         disabledReason={composerDisabledReason}
@@ -1818,6 +2034,12 @@ export function TalkRoomScreen({
               }
             : undefined
         }
+        onAddToTodoNote={(m) => void handleAddToTodoNote(m)}
+        onEnterSelectionMode={(m) => {
+          setSelectedMessage(null);
+          setSelectionMode(true);
+          setSelectedMessageIds(new Set([m.id]));
+        }}
         onCopyText={(txt) => void handleCopyMessageText(txt)}
         onUnsend={(m) => void handleUnsend(m)}
         onClose={() => setSelectedMessage(null)}
@@ -1859,6 +2081,7 @@ export function TalkRoomScreen({
         roomName={displayRoomName}
         roomType={roomType}
         roomMemberIds={currentRoomMemberIds}
+        roomPresence={roomPresence}
         friends={friends}
         friendAliases={friendAliases}
         myUserId={profile.userId}
@@ -1868,6 +2091,7 @@ export function TalkRoomScreen({
         wallpaperId={wallpaperId}
         isMuted={isMuted}
         onClose={() => setIsRoomToolsOpen(false)}
+        onSendTextDirect={handleSendText}
         onCreatePoll={async (params) => {
           await createRoomPoll({
             roomDocId: roomId,

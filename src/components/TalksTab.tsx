@@ -21,6 +21,7 @@ import {
   deriveDmRoomId,
   filterRoomsByFolder,
   formatRoomListTime,
+  isEffectiveOwner,
   isKeepMemoRoom,
   isRoomUnread,
   type ChatUserProfile,
@@ -36,6 +37,7 @@ import { PWAInstallButton } from './PWAInstallButton';
 interface TalksTabProps {
   profile: ChatUserProfile;
   friends: FriendEntry[];
+  allUsers?: ChatUserProfile[];
   friendAliases?: Record<string, string>;
   rooms: RoomSummary[];
   roomReadMap: Record<string, number>;
@@ -46,6 +48,7 @@ interface TalksTabProps {
   canViewUserIds?: boolean;
   showInlineUserIds?: boolean;
   onOpenOwnerConsole?: () => void;
+  onOpenQuickSwitcher?: () => void;
   onOpenRoom: (room: RoomSummary) => void;
   onOpenKeepMemo?: () => void;
   onOpenAiFriend?: () => void;
@@ -65,6 +68,7 @@ interface TalksTabProps {
 export function TalksTab({
   profile,
   friends,
+  allUsers = [],
   friendAliases = {},
   rooms,
   roomReadMap,
@@ -75,6 +79,7 @@ export function TalksTab({
   canViewUserIds,
   showInlineUserIds = true,
   onOpenOwnerConsole,
+  onOpenQuickSwitcher,
   onOpenRoom,
   onOpenKeepMemo,
   onOpenAiFriend,
@@ -101,6 +106,14 @@ export function TalksTab({
     return map;
   }, [friends]);
 
+  const userMap = useMemo(() => {
+    const map = new Map<string, ChatUserProfile>();
+    for (const u of allUsers) {
+      map.set(u.userId, u);
+    }
+    return map;
+  }, [allUsers]);
+
   const hasKeepMemoInRooms = useMemo(
     () => rooms.some((r) => isKeepMemoRoom(r.roomId, profile.userId)),
     [profile.userId, rooms]
@@ -125,6 +138,7 @@ export function TalksTab({
           peerAvatarUrl: '',
           peerId: room.roomId,
           peerIsOwner: false,
+          peerIsVip: false,
           peerOwnerStyle: undefined as OwnerStyleId | undefined,
           peerOwnerTitle: undefined as string | undefined,
           isKeepMemo: true,
@@ -140,6 +154,7 @@ export function TalksTab({
             peerAvatarUrl: '',
             peerId: AI_FRIEND_USER_ID,
             peerIsOwner: false,
+            peerIsVip: false,
             peerOwnerStyle: undefined as OwnerStyleId | undefined,
             peerOwnerTitle: undefined as string | undefined,
             isKeepMemo: false,
@@ -147,15 +162,20 @@ export function TalksTab({
           };
         }
         const friend = friendMap.get(peerId);
-        if (friend) {
+        const dirUser = userMap.get(peerId);
+        if (friend || dirUser) {
           return {
             ...room,
-            name: friendAliases[friend.friendId] || friend.nickname,
-            peerAvatarUrl: friend.avatarUrl,
-            peerId: friend.friendId,
-            peerIsOwner: Boolean(friend.isOwner),
-            peerOwnerStyle: friend.ownerStyle,
-            peerOwnerTitle: friend.ownerTitle,
+            name: friendAliases[peerId] || friend?.nickname || dirUser?.nickname || room.name,
+            peerAvatarUrl: friend?.avatarUrl || dirUser?.avatarUrl || '',
+            peerId,
+            peerIsOwner: isEffectiveOwner(
+              dirUser?.isOwner ?? friend?.isOwner,
+              dirUser?.ownerEpoch ?? friend?.ownerEpoch
+            ),
+            peerIsVip: Boolean(dirUser?.isVip ?? friend?.isVip),
+            peerOwnerStyle: dirUser?.ownerStyle ?? friend?.ownerStyle,
+            peerOwnerTitle: dirUser?.ownerTitle ?? friend?.ownerTitle,
             isKeepMemo: false,
             isAiFriend: false,
           };
@@ -166,6 +186,7 @@ export function TalksTab({
             peerAvatarUrl: '',
             peerId,
             peerIsOwner: false,
+            peerIsVip: false,
             peerOwnerStyle: undefined as OwnerStyleId | undefined,
             peerOwnerTitle: undefined as string | undefined,
             isKeepMemo: false,
@@ -178,6 +199,7 @@ export function TalksTab({
         peerAvatarUrl: '',
         peerId: room.roomId,
         peerIsOwner: false,
+        peerIsVip: false,
         peerOwnerStyle: undefined as OwnerStyleId | undefined,
         peerOwnerTitle: undefined as string | undefined,
         isKeepMemo: false,
@@ -193,7 +215,7 @@ export function TalksTab({
       roomReadMap,
       (r) => r.roomId
     );
-  }, [aiRoomId, folderFilter, friendAliases, friendMap, profile.userId, roomReadMap, rooms, searchQuery]);
+  }, [aiRoomId, folderFilter, friendAliases, friendMap, profile.userId, roomReadMap, rooms, searchQuery, userMap]);
 
   const unreadTotalCount = useMemo(
     () => computeTotalUnreadCount(rooms, profile.userId, roomReadMap, unreadCountsByRoom),
@@ -230,6 +252,18 @@ export function TalksTab({
             >
               <Crown className="w-3.5 h-3.5" aria-hidden="true" />
               <span>管理</span>
+            </button>
+          )}
+          {onOpenQuickSwitcher && (
+            <button
+              type="button"
+              onClick={onOpenQuickSwitcher}
+              aria-label="クイック検索を開く"
+              title="クイック移動 (Ctrl/⌘+K)"
+              data-testid="open-quick-switcher-btn"
+              className="min-w-[34px] min-h-[36px] px-2 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 flex items-center justify-center transition-colors cursor-pointer"
+            >
+              <Search className="w-4 h-4" aria-hidden="true" />
             </button>
           )}
           {onOpenNotificationsInbox && (
@@ -486,6 +520,7 @@ export function TalksTab({
                       avatarUrl={room.peerAvatarUrl}
                       size="lg"
                       isOwner={room.peerIsOwner}
+                      isVip={room.peerIsVip}
                       ownerStyle={room.peerOwnerStyle}
                     />
                   )}
@@ -499,6 +534,7 @@ export function TalksTab({
                         <OwnerName
                           name={room.name}
                           isOwner={room.peerIsOwner}
+                          isVip={room.peerIsVip}
                           ownerStyle={room.peerOwnerStyle}
                           ownerTitle={room.peerOwnerTitle}
                           compactBadge

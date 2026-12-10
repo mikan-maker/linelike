@@ -8,7 +8,7 @@
 5. **Temporal Integrity & Bounded Payloads**: `createdAt` and `updatedAt` must equal `request.time`. All IDs match `^[a-zA-Z0-9_-]+$` (max 64 chars), `text` <= 2000 chars, `imageUrl` <= 350,000 chars.
 6. **Web Push Subscriptions & SSRF Guard**: `/users/{userId}/pushSubscriptions/{subId}` enforces strict `https://` endpoint syntax; backend `/api/push/*` rejects loopback/private IP/HTTP endpoints before invoking `web-push`.
 7. **Server-Saved Custom Stickers & Moderation**: `/customStickers/{stickerId}` enforces strict schema, bounded `https://` or `data:image/` URLs (<= 350KB), and `scope == 'global'` bounded list queries; `/bans/{userId}` and `/rooms/{roomId}/presence/{presenceUserId}` enforce `isValidId` and temporal integrity.
-8. **Role Isolation & Owner Epoch**: Owner privileges (`isOwner` + `ownerEpoch === 2`) and VIP ID-visibility (`AdminLike` salted SHA-256 hash) are strictly decoupled; pre-epoch Owner flags are automatically ignored and cleared.
+8. **Role Isolation, Owner Epoch & Public Directory**: Owner privileges (`isOwner` + `ownerEpoch === 2`) and VIP (`AdminLike` salted SHA-256 hash; immutable `"VIP"` badge + `u_...` visibility only) are strictly decoupled; pre-epoch Owner flags are automatically ignored and cleared. `/users/{userId}` holds only public profile fields (no email/PII) and supports bounded `list` queries validating `isValidId(resource.data.userId)`.
 
 ## 2. Dirty Dozen Payloads (Must All Be Denied)
 1. **Room Enumeration**: `list /rooms` (scraping rooms).

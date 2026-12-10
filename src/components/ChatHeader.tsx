@@ -29,10 +29,12 @@ interface ChatHeaderProps {
   viewerIsOwner?: boolean;
   canViewUserIds?: boolean;
   roomParticipantCount?: number;
+  onlineCount?: number;
   isRoomLocked?: boolean;
   slowModeSec?: number;
   dmPeerId?: string | null;
   dmPeerIsOwner?: boolean;
+  dmPeerIsVip?: boolean;
   dmPeerOwnerStyle?: OwnerStyleId;
   dmPeerOwnerTitle?: string;
   onOpenOwnerConsole?: () => void;
@@ -59,10 +61,12 @@ export function ChatHeader({
   viewerIsOwner = false,
   canViewUserIds,
   roomParticipantCount = 0,
+  onlineCount = 0,
   isRoomLocked = false,
   slowModeSec = 0,
   dmPeerId = null,
   dmPeerIsOwner = false,
+  dmPeerIsVip = false,
   dmPeerOwnerStyle,
   dmPeerOwnerTitle,
   onOpenOwnerConsole,
@@ -95,6 +99,7 @@ export function ChatHeader({
               <OwnerName
                 name={roomName}
                 isOwner={dmPeerIsOwner}
+                isVip={dmPeerIsVip}
                 ownerStyle={dmPeerOwnerStyle}
                 ownerTitle={dmPeerOwnerTitle}
                 onDarkBg
@@ -121,17 +126,32 @@ export function ChatHeader({
           ) : (canViewUserIds ?? viewerIsOwner) && dmPeerId ? (
             <div className="mt-0.5 flex items-center gap-1.5">
               <OwnerIdChip userId={dmPeerId} onDarkBg compact />
+              {onlineCount > 0 && (
+                <span className="text-[10px] text-emerald-200 font-semibold whitespace-nowrap">
+                  オンライン {onlineCount}人
+                </span>
+              )}
               {slowModeSec > 0 && (
                 <span className="text-[10px] text-amber-100/90 font-semibold whitespace-nowrap">
                   低速{slowModeSec}s
                 </span>
               )}
             </div>
-          ) : isRoomLocked || slowModeSec > 0 ? (
-            <p className="text-[10px] text-amber-100/90 truncate leading-tight">
-              {isRoomLocked ? '閲覧専用（発言ロック中）' : ''}
-              {isRoomLocked && slowModeSec > 0 ? ' ・ ' : ''}
-              {slowModeSec > 0 ? `低速モード ${slowModeSec}秒` : ''}
+          ) : isRoomLocked || slowModeSec > 0 || onlineCount > 0 ? (
+            <p className="text-[10px] text-white/85 truncate leading-tight flex items-center gap-1.5">
+              {onlineCount > 0 && (
+                <span className="text-emerald-200 font-semibold">
+                  ● オンライン {onlineCount}人
+                </span>
+              )}
+              {(isRoomLocked || slowModeSec > 0) && (
+                <span className="text-amber-100/95">
+                  {onlineCount > 0 ? '・ ' : ''}
+                  {isRoomLocked ? '閲覧専用（発言ロック中）' : ''}
+                  {isRoomLocked && slowModeSec > 0 ? ' ・ ' : ''}
+                  {slowModeSec > 0 ? `低速モード ${slowModeSec}秒` : ''}
+                </span>
+              )}
             </p>
           ) : null}
         </div>

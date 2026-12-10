@@ -41,6 +41,56 @@
   }
 }
 
+@keyframes owner-halo-spin-reverse {
+  0% {
+    transform: rotate(360deg);
+  }
+  100% {
+    transform: rotate(0deg);
+  }
+}
+
+@keyframes owner-aura-pulse {
+  0%,
+  100% {
+    opacity: 0.55;
+    transform: scale(0.98);
+  }
+  50% {
+    opacity: 0.95;
+    transform: scale(1.06);
+  }
+}
+
+@keyframes owner-gleam-sweep {
+  0% {
+    transform: translateX(-140%) skewX(-24deg);
+  }
+  45%,
+  100% {
+    transform: translateX(220%) skewX(-24deg);
+  }
+}
+
+@keyframes vip-prism-spin {
+  0% {
+    transform: rotate(0deg);
+  }
+  100% {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes vip-sheen-sweep {
+  0% {
+    transform: translateX(-140%) skewX(-20deg);
+  }
+  55%,
+  100% {
+    transform: translateX(220%) skewX(-20deg);
+  }
+}
+
 @keyframes owner-shimmer {
   0% {
     background-position: 0% 50%;
@@ -54,12 +104,44 @@
 }
 
 .owner-halo-ring {
-  animation: owner-halo-spin 5s linear infinite;
+  animation: owner-halo-spin 4.5s linear infinite;
+}
+
+.owner-halo-ring-outer {
+  animation: owner-halo-spin-reverse 8s linear infinite;
+}
+
+.owner-aura-pulse {
+  animation: owner-aura-pulse 2.8s ease-in-out infinite;
+}
+
+.owner-badge-gleam::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.72), transparent);
+  animation: owner-gleam-sweep 3.2s ease-in-out infinite;
+  pointer-events: none;
+}
+
+.vip-prism-ring {
+  animation: vip-prism-spin 9s linear infinite;
+}
+
+.vip-badge-sheen::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  width: 38%;
+  background: linear-gradient(90deg, transparent, rgba(224, 242, 254, 0.55), transparent);
+  animation: vip-sheen-sweep 4.8s ease-in-out infinite;
+  pointer-events: none;
 }
 
 .owner-name-shimmer {
   background-size: 200% 200%;
-  animation: owner-shimmer 4s ease infinite;
+  animation: owner-shimmer 3.6s ease infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -72,3 +154,4 @@
     scroll-behavior: auto !important;
   }
 }
+

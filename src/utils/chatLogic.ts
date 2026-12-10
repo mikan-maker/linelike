@@ -21,48 +21,48 @@ export const OWNER_STYLES: ReadonlyArray<OwnerStyleConfig> = [
   {
     id: 'gold_crown',
     label: 'ゴールドクラウン',
-    description: '黄金の王冠リング＆ゴールドグラデ',
-    ringBg: 'linear-gradient(135deg, #F59E0B 0%, #FEF08A 35%, #D97706 70%, #FDE047 100%)',
-    glowShadow: '0 0 12px rgba(245, 158, 11, 0.55)',
-    nameClass: 'bg-gradient-to-r from-amber-600 via-yellow-500 to-amber-700 bg-clip-text text-transparent font-extrabold owner-name-shimmer',
-    nameOnDarkClass: 'bg-gradient-to-r from-amber-200 via-yellow-100 to-amber-300 bg-clip-text text-transparent font-extrabold owner-name-shimmer',
-    badgeClass: 'bg-gradient-to-r from-amber-500 via-yellow-400 to-amber-600 text-slate-950 border border-amber-200/80 shadow-xs',
+    description: '至高の黄金王冠＆光彩オーラリング',
+    ringBg: 'conic-gradient(from 0deg, #B45309, #F59E0B, #FEF9C3, #FACC15, #F97316, #FDE047, #B45309)',
+    glowShadow: '0 0 18px rgba(245, 158, 11, 0.72), 0 0 6px rgba(254, 240, 138, 0.9)',
+    nameClass: 'bg-gradient-to-r from-amber-700 via-yellow-500 to-amber-600 bg-clip-text text-transparent font-black tracking-tight owner-name-shimmer drop-shadow-[0_1px_1px_rgba(245,158,11,0.22)]',
+    nameOnDarkClass: 'bg-gradient-to-r from-amber-200 via-yellow-50 to-amber-300 bg-clip-text text-transparent font-black tracking-tight owner-name-shimmer drop-shadow-[0_1px_4px_rgba(251,191,36,0.45)]',
+    badgeClass: 'owner-badge-gleam relative overflow-hidden bg-gradient-to-r from-amber-500 via-yellow-300 to-amber-600 text-slate-950 border border-amber-100/90 shadow-[0_2px_10px_rgba(245,158,11,0.45)]',
     badgeIcon: '👑',
     swatchHex: '#F59E0B',
   },
   {
     id: 'royal_aurora',
     label: 'ロイヤルオーロラ',
-    description: '虹色のオーロラオーラ＆プラチナ名',
-    ringBg: 'linear-gradient(135deg, #6366F1 0%, #EC4899 35%, #06B6D4 70%, #A855F7 100%)',
-    glowShadow: '0 0 12px rgba(168, 85, 247, 0.5)',
-    nameClass: 'bg-gradient-to-r from-indigo-600 via-fuchsia-600 to-cyan-600 bg-clip-text text-transparent font-extrabold owner-name-shimmer',
-    nameOnDarkClass: 'bg-gradient-to-r from-sky-200 via-fuchsia-200 to-amber-200 bg-clip-text text-transparent font-extrabold owner-name-shimmer',
-    badgeClass: 'bg-gradient-to-r from-indigo-600 via-purple-600 to-pink-500 text-white border border-white/40 shadow-xs',
-    badgeIcon: '💎',
+    description: '七彩オーロラ光環＆プラチナクラウン',
+    ringBg: 'conic-gradient(from 45deg, #6366F1, #EC4899, #F59E0B, #06B6D4, #A855F7, #6366F1)',
+    glowShadow: '0 0 18px rgba(168, 85, 247, 0.65), 0 0 6px rgba(56, 189, 248, 0.75)',
+    nameClass: 'bg-gradient-to-r from-indigo-700 via-fuchsia-600 to-cyan-600 bg-clip-text text-transparent font-black tracking-tight owner-name-shimmer drop-shadow-[0_1px_1px_rgba(168,85,247,0.2)]',
+    nameOnDarkClass: 'bg-gradient-to-r from-sky-200 via-fuchsia-100 to-amber-200 bg-clip-text text-transparent font-black tracking-tight owner-name-shimmer drop-shadow-[0_1px_4px_rgba(217,70,239,0.45)]',
+    badgeClass: 'owner-badge-gleam relative overflow-hidden bg-gradient-to-r from-indigo-600 via-fuchsia-600 to-pink-500 text-white border border-white/60 shadow-[0_2px_10px_rgba(168,85,247,0.45)]',
+    badgeIcon: '🌟',
     swatchHex: '#8B5CF6',
   },
   {
     id: 'emerald_legend',
     label: 'エメラルドレジェンド',
-    description: '翠玉の輝き＆LINEマスター称号',
-    ringBg: 'linear-gradient(135deg, #059669 0%, #6EE7B7 35%, #0284C7 70%, #34D399 100%)',
-    glowShadow: '0 0 12px rgba(16, 185, 129, 0.5)',
-    nameClass: 'bg-gradient-to-r from-emerald-700 via-teal-500 to-cyan-600 bg-clip-text text-transparent font-extrabold owner-name-shimmer',
-    nameOnDarkClass: 'bg-gradient-to-r from-emerald-200 via-teal-100 to-cyan-200 bg-clip-text text-transparent font-extrabold owner-name-shimmer',
-    badgeClass: 'bg-gradient-to-r from-emerald-600 to-teal-500 text-white border border-emerald-200/60 shadow-xs',
+    description: '翠玉の光彩＆マスタークレスト',
+    ringBg: 'conic-gradient(from 90deg, #047857, #34D399, #A7F3D0, #0284C7, #10B981, #047857)',
+    glowShadow: '0 0 18px rgba(16, 185, 129, 0.65), 0 0 6px rgba(110, 231, 183, 0.8)',
+    nameClass: 'bg-gradient-to-r from-emerald-800 via-teal-500 to-cyan-600 bg-clip-text text-transparent font-black tracking-tight owner-name-shimmer drop-shadow-[0_1px_1px_rgba(16,185,129,0.22)]',
+    nameOnDarkClass: 'bg-gradient-to-r from-emerald-200 via-teal-50 to-cyan-200 bg-clip-text text-transparent font-black tracking-tight owner-name-shimmer drop-shadow-[0_1px_4px_rgba(52,211,153,0.45)]',
+    badgeClass: 'owner-badge-gleam relative overflow-hidden bg-gradient-to-r from-emerald-600 via-teal-500 to-cyan-600 text-white border border-emerald-100/70 shadow-[0_2px_10px_rgba(16,185,129,0.42)]',
     badgeIcon: '✨',
     swatchHex: '#10B981',
   },
   {
     id: 'crimson_emperor',
     label: 'クリムゾンエンペラー',
-    description: '深紅と金の帝王フレーム',
-    ringBg: 'linear-gradient(135deg, #DC2626 0%, #FBBF24 35%, #991B1B 70%, #FB7185 100%)',
-    glowShadow: '0 0 12px rgba(220, 38, 38, 0.5)',
-    nameClass: 'bg-gradient-to-r from-rose-700 via-red-500 to-amber-600 bg-clip-text text-transparent font-extrabold owner-name-shimmer',
-    nameOnDarkClass: 'bg-gradient-to-r from-rose-200 via-amber-200 to-red-200 bg-clip-text text-transparent font-extrabold owner-name-shimmer',
-    badgeClass: 'bg-gradient-to-r from-rose-600 via-red-600 to-amber-500 text-white border border-amber-200/60 shadow-xs',
+    description: '紅蓮と金の帝王ヘイローフレーム',
+    ringBg: 'conic-gradient(from 0deg, #991B1B, #EF4444, #FDE047, #F97316, #FB7185, #991B1B)',
+    glowShadow: '0 0 18px rgba(220, 38, 38, 0.65), 0 0 6px rgba(251, 191, 36, 0.75)',
+    nameClass: 'bg-gradient-to-r from-rose-700 via-red-500 to-amber-600 bg-clip-text text-transparent font-black tracking-tight owner-name-shimmer drop-shadow-[0_1px_1px_rgba(220,38,38,0.2)]',
+    nameOnDarkClass: 'bg-gradient-to-r from-rose-200 via-amber-100 to-red-200 bg-clip-text text-transparent font-black tracking-tight owner-name-shimmer drop-shadow-[0_1px_4px_rgba(244,63,94,0.45)]',
+    badgeClass: 'owner-badge-gleam relative overflow-hidden bg-gradient-to-r from-rose-600 via-red-500 to-amber-500 text-white border border-amber-100/75 shadow-[0_2px_10px_rgba(225,29,72,0.45)]',
     badgeIcon: '🔥',
     swatchHex: '#E11D48',
   },
@@ -71,6 +71,20 @@ export const OWNER_STYLES: ReadonlyArray<OwnerStyleConfig> = [
 export const DEFAULT_OWNER_STYLE: OwnerStyleId = 'gold_crown';
 export const DEFAULT_OWNER_TITLE = 'OWNER';
 export const OWNER_REACTION_EMOJIS = ['👑', '💎', '🔥', '✨', '🎉', '💯'] as const;
+
+// Immutable VIP badge label (cannot be renamed or customized by users)
+export const VIP_BADGE_LABEL = 'VIP' as const;
+
+export const VIP_STYLE_CONFIG = {
+  label: VIP_BADGE_LABEL,
+  icon: '💎',
+  ringBg: 'conic-gradient(from 0deg, #0284C7, #38BDF8, #E0F2FE, #6366F1, #0EA5E9, #0284C7)',
+  glowShadow: '0 0 11px rgba(14, 165, 233, 0.45)',
+  badgeClass:
+    'vip-badge-sheen relative overflow-hidden bg-gradient-to-r from-sky-500 via-cyan-400 to-indigo-500 text-white border border-sky-100/80 shadow-xs',
+  nameClass: 'text-sky-700 font-bold',
+  nameOnDarkClass: 'text-sky-200 font-bold',
+} as const;
 
 export function getOwnerStyleConfig(styleId?: OwnerStyleId | string | null): OwnerStyleConfig {
   return OWNER_STYLES.find((s) => s.id === styleId) ?? OWNER_STYLES[0];
@@ -88,9 +102,11 @@ export interface ChatUserProfile {
   statusMessage: string;
   avatarUrl: string;
   isOwner?: boolean;
+  isVip?: boolean;
   ownerStyle?: OwnerStyleId;
   ownerTitle?: string;
   ownerEpoch?: number;
+  updatedAtMs?: number;
 }
 
 export interface RecentAccount {
@@ -99,6 +115,7 @@ export interface RecentAccount {
   avatarUrl: string;
   lastUsedAtMs: number;
   isOwner?: boolean;
+  isVip?: boolean;
   ownerStyle?: OwnerStyleId;
   ownerTitle?: string;
   ownerEpoch?: number;
@@ -113,6 +130,7 @@ export interface FriendEntry {
   roomId: string;
   addedAtMs: number;
   isOwner?: boolean;
+  isVip?: boolean;
   ownerStyle?: OwnerStyleId;
   ownerTitle?: string;
   ownerEpoch?: number;
@@ -148,6 +166,7 @@ export interface ChatMessage {
   senderName: string;
   senderAvatarUrl: string;
   senderIsOwner?: boolean;
+  senderIsVip?: boolean;
   senderOwnerStyle?: OwnerStyleId;
   senderOwnerTitle?: string;
   senderOwnerEpoch?: number;
@@ -232,7 +251,11 @@ export type ChatWallpaperId =
   | 'sakura_pink'
   | 'warm_sand'
   | 'midnight_navy'
-  | 'slate_clean';
+  | 'slate_clean'
+  | 'aurora_violet'
+  | 'matcha_latte'
+  | 'sunset_coral'
+  | 'obsidian_dark';
 
 export interface ChatWallpaperTheme {
   id: ChatWallpaperId;
@@ -306,6 +329,46 @@ export const CHAT_WALLPAPERS: ReadonlyArray<ChatWallpaperTheme> = [
     swatchColor: '#E8EDF3',
     darkTextOnBg: true,
   },
+  {
+    id: 'aurora_violet',
+    label: 'オーロラバイオレット',
+    bgClass: 'bg-gradient-to-br from-[#3B2667] via-[#51348E] to-[#235789]',
+    headerClass: 'bg-[#2C1C52]',
+    dateChipClass: 'bg-black/40 text-indigo-100',
+    emptyBoxClass: 'bg-white/15 text-white',
+    swatchColor: '#51348E',
+    darkTextOnBg: false,
+  },
+  {
+    id: 'matcha_latte',
+    label: '抹茶ミルク',
+    bgClass: 'bg-[#C4D7B2]',
+    headerClass: 'bg-[#5B7D4C]',
+    dateChipClass: 'bg-[#48653B]/75 text-white',
+    emptyBoxClass: 'bg-[#48653B]/65 text-white',
+    swatchColor: '#A9C495',
+    darkTextOnBg: true,
+  },
+  {
+    id: 'sunset_coral',
+    label: 'サンセットコーラル',
+    bgClass: 'bg-gradient-to-b from-[#E5989B] to-[#FFB4A2]',
+    headerClass: 'bg-[#9D5B62]',
+    dateChipClass: 'bg-[#7F464D]/75 text-white',
+    emptyBoxClass: 'bg-[#7F464D]/65 text-white',
+    swatchColor: '#E5989B',
+    darkTextOnBg: false,
+  },
+  {
+    id: 'obsidian_dark',
+    label: 'オブシディアン',
+    bgClass: 'bg-[#12161E]',
+    headerClass: 'bg-[#0B0E14]',
+    dateChipClass: 'bg-white/10 text-slate-200',
+    emptyBoxClass: 'bg-white/10 text-slate-200',
+    swatchColor: '#12161E',
+    darkTextOnBg: false,
+  },
 ];
 
 export const DEFAULT_QUICK_PHRASES: ReadonlyArray<string> = [
@@ -317,6 +380,15 @@ export const DEFAULT_QUICK_PHRASES: ReadonlyArray<string> = [
   'ごめんなさい、少し遅れます！',
 ];
 
+export const STATUS_MESSAGE_PRESETS: ReadonlyArray<string> = [
+  '💻 作業中',
+  '☕ 休憩中',
+  '🎮 ゲーム中',
+  '📞 通話OK',
+  '💤 おやすみ',
+  '✨ 雑談歓迎',
+];
+
 export const DEFAULT_ROOM_NAME = '秘密のトークルーム';
 export const DEFAULT_STATUS_MESSAGE = 'よろしくお願いします！';
 export const MAX_NICKNAME_LENGTH = 40;
@@ -325,6 +397,11 @@ export const MAX_ROOM_NAME_LENGTH = 80;
 export const MAX_MESSAGE_TEXT_LENGTH = 2000;
 export const MAX_READ_BY_COUNT = 50;
 export const REACTION_EMOJIS = ['👍', '❤️', '😂', '😮', '😢', '🙏'] as const;
+export const EXTENDED_REACTION_EMOJIS = [
+  '🎉', '🔥', '💯', '🙌', '👏', '🤔', '😭', '🤩',
+  '👀', '🫶', '🥳', '🚀', '🙏', '🫡', '✨', '🤝',
+  '💖', '⭐', '✅', '⚡', '🍀', '🎵', '☕', '🌈',
+] as const;
 
 export const DISAPPEARING_TIMER_OPTIONS = [
   { seconds: 0, label: 'オフ', shortLabel: 'オフ' },
@@ -354,9 +431,11 @@ const STORAGE_BOOKMARKS_PREFIX = 'line_webchat_bookmarks_v1_';
 const STORAGE_NOTIF_HISTORY_PREFIX = 'line_webchat_notif_history_v1_';
 
 export type ChatFontSize = 'sm' | 'md' | 'lg';
+export type ChatBubbleDensity = 'standard' | 'compact';
 
 export interface ChatPreferences {
   fontSize: ChatFontSize;
+  bubbleDensity: ChatBubbleDensity;
   enterToSend: boolean;
   stickerPreviewMode: boolean;
   stickerSuggestEnabled: boolean;
@@ -366,6 +445,7 @@ export interface ChatPreferences {
 
 export const DEFAULT_CHAT_PREFERENCES: ChatPreferences = {
   fontSize: 'md',
+  bubbleDensity: 'standard',
   enterToSend: true,
   stickerPreviewMode: false,
   stickerSuggestEnabled: true,
@@ -848,6 +928,7 @@ export function loadStoredUserProfile(): ChatUserProfile | null {
             : '',
         avatarUrl: typeof parsed.avatarUrl === 'string' ? parsed.avatarUrl : '',
         isOwner: effectiveOwner,
+        isVip: Boolean(parsed.isVip),
         ownerStyle: isValidOwnerStyle(parsed.ownerStyle) ? parsed.ownerStyle : DEFAULT_OWNER_STYLE,
         ownerTitle:
           typeof parsed.ownerTitle === 'string' && parsed.ownerTitle.trim()
@@ -900,6 +981,7 @@ export function loadRecentAccounts(): RecentAccount[] {
               ? item.lastUsedAtMs
               : 0,
           isOwner: effectiveOwner,
+          isVip: Boolean(item.isVip),
           ownerStyle: isValidOwnerStyle(item.ownerStyle) ? item.ownerStyle : DEFAULT_OWNER_STYLE,
           ownerTitle:
             typeof item.ownerTitle === 'string' && item.ownerTitle.trim()
@@ -932,6 +1014,7 @@ export function saveRecentAccount(profile: ChatUserProfile): RecentAccount[] {
     avatarUrl: profile.avatarUrl.slice(0, 180000),
     lastUsedAtMs: Date.now(),
     isOwner: effectiveOwner,
+    isVip: Boolean(profile.isVip),
     ownerStyle: isValidOwnerStyle(profile.ownerStyle) ? profile.ownerStyle : DEFAULT_OWNER_STYLE,
     ownerTitle: sanitizeOwnerTitle(profile.ownerTitle || DEFAULT_OWNER_TITLE) || DEFAULT_OWNER_TITLE,
     ownerEpoch: effectiveOwner ? CURRENT_OWNER_EPOCH : undefined,
@@ -962,6 +1045,7 @@ export function saveUserProfile(
     statusMessage?: string;
     avatarUrl?: string;
     isOwner?: boolean;
+    isVip?: boolean;
     ownerStyle?: OwnerStyleId;
     ownerTitle?: string;
     ownerEpoch?: number;
@@ -986,6 +1070,7 @@ export function saveUserProfile(
         : DEFAULT_STATUS_MESSAGE,
     avatarUrl: options?.avatarUrl ?? '',
     isOwner: effectiveOwner,
+    isVip: Boolean(options?.isVip),
     ownerStyle: isValidOwnerStyle(options?.ownerStyle) ? options.ownerStyle : DEFAULT_OWNER_STYLE,
     ownerTitle:
       options?.ownerTitle !== undefined
@@ -1412,8 +1497,11 @@ export function loadChatPreferences(): ChatPreferences {
     const parsed = JSON.parse(raw) as Partial<ChatPreferences>;
     const fontSize: ChatFontSize =
       parsed.fontSize === 'sm' || parsed.fontSize === 'lg' ? parsed.fontSize : 'md';
+    const bubbleDensity: ChatBubbleDensity =
+      parsed.bubbleDensity === 'compact' ? 'compact' : 'standard';
     return {
       fontSize,
+      bubbleDensity,
       enterToSend:
         typeof parsed.enterToSend === 'boolean'
           ? parsed.enterToSend
@@ -1963,6 +2051,7 @@ export interface RoomPresenceEntry {
   nickname: string;
   avatarUrl: string;
   isOwner: boolean;
+  isVip?: boolean;
   ownerStyle?: OwnerStyleId;
   ownerTitle?: string;
   ownerEpoch?: number;
@@ -1983,8 +2072,9 @@ export interface DiscoveredUserEntry {
   nickname: string;
   avatarUrl: string;
   statusMessage: string;
-  source: 'self' | 'friend' | 'room' | 'message' | 'recent' | 'ai' | 'presence';
+  source: 'self' | 'friend' | 'room' | 'message' | 'recent' | 'ai' | 'presence' | 'directory';
   isOwner: boolean;
+  isVip: boolean;
   ownerStyle?: OwnerStyleId;
   ownerTitle?: string;
   roomIds: string[];
@@ -2000,6 +2090,7 @@ export function collectDiscoveredUsers(params: {
   activeRoomMessages?: ReadonlyArray<ChatMessage>;
   fetchedProfiles?: Record<string, ChatUserProfile>;
   roomPresence?: ReadonlyArray<RoomPresenceEntry>;
+  allUsers?: ReadonlyArray<ChatUserProfile>;
   nowMs?: number;
 }): DiscoveredUserEntry[] {
   const {
@@ -2010,6 +2101,7 @@ export function collectDiscoveredUsers(params: {
     activeRoomMessages = [],
     fetchedProfiles = {},
     roomPresence = [],
+    allUsers = [],
     nowMs = Date.now(),
   } = params;
   const map = new Map<string, DiscoveredUserEntry>();
@@ -2021,6 +2113,7 @@ export function collectDiscoveredUsers(params: {
     statusMessage?: string;
     source: DiscoveredUserEntry['source'];
     isOwner?: boolean;
+    isVip?: boolean;
     ownerStyle?: OwnerStyleId;
     ownerTitle?: string;
     roomId?: string;
@@ -2034,13 +2127,22 @@ export function collectDiscoveredUsers(params: {
     if (entry.roomId && !nextRoomIds.includes(entry.roomId)) {
       nextRoomIds.push(entry.roomId);
     }
+    const resolvedSource: DiscoveredUserEntry['source'] =
+      prev?.source === 'self'
+        ? 'self'
+        : prev?.source === 'friend'
+          ? 'friend'
+          : entry.source === 'friend'
+            ? 'friend'
+            : prev?.source ?? entry.source;
     map.set(uid, {
       userId: uid,
       nickname: entry.nickname || prev?.nickname || (uid === AI_FRIEND_USER_ID ? AI_FRIEND_PROFILE.nickname : uid),
       avatarUrl: entry.avatarUrl ?? prev?.avatarUrl ?? '',
       statusMessage: entry.statusMessage ?? prev?.statusMessage ?? '',
-      source: prev?.source === 'self' ? 'self' : prev?.source === 'friend' ? 'friend' : entry.source,
+      source: resolvedSource,
       isOwner: Boolean(entry.isOwner || prev?.isOwner),
+      isVip: Boolean(entry.isVip || prev?.isVip),
       ownerStyle: entry.ownerStyle ?? prev?.ownerStyle,
       ownerTitle: entry.ownerTitle ?? prev?.ownerTitle,
       roomIds: nextRoomIds,
@@ -2056,6 +2158,7 @@ export function collectDiscoveredUsers(params: {
     statusMessage: selfProfile.statusMessage,
     source: 'self',
     isOwner: isEffectiveOwner(selfProfile.isOwner, selfProfile.ownerEpoch),
+    isVip: Boolean(selfProfile.isVip),
     ownerStyle: selfProfile.ownerStyle,
     ownerTitle: selfProfile.ownerTitle,
     lastSeenAtMs: nowMs,
@@ -2068,6 +2171,7 @@ export function collectDiscoveredUsers(params: {
       avatarUrl: p.avatarUrl,
       source: 'presence',
       isOwner: isEffectiveOwner(p.isOwner, p.ownerEpoch),
+      isVip: Boolean(p.isVip),
       ownerStyle: p.ownerStyle,
       ownerTitle: p.ownerTitle,
       roomId: p.roomId,
@@ -2084,10 +2188,27 @@ export function collectDiscoveredUsers(params: {
       statusMessage: f.statusMessage,
       source: 'friend',
       isOwner: isEffectiveOwner(f.isOwner, f.ownerEpoch),
+      isVip: Boolean(f.isVip),
       ownerStyle: f.ownerStyle,
       ownerTitle: f.ownerTitle,
       roomId: f.roomId,
       lastSeenAtMs: f.addedAtMs,
+    });
+  }
+
+  for (const u of allUsers) {
+    if (!u || !u.userId) continue;
+    upsert({
+      userId: u.userId,
+      nickname: u.nickname,
+      avatarUrl: u.avatarUrl,
+      statusMessage: u.statusMessage,
+      source: u.userId === AI_FRIEND_USER_ID ? 'ai' : 'directory',
+      isOwner: isEffectiveOwner(u.isOwner, u.ownerEpoch),
+      isVip: Boolean(u.isVip),
+      ownerStyle: u.ownerStyle,
+      ownerTitle: u.ownerTitle,
+      lastSeenAtMs: u.updatedAtMs ?? 0,
     });
   }
 
@@ -2117,6 +2238,7 @@ export function collectDiscoveredUsers(params: {
       avatarUrl: acc.avatarUrl,
       source: 'recent',
       isOwner: isEffectiveOwner(acc.isOwner, acc.ownerEpoch),
+      isVip: Boolean(acc.isVip),
       ownerStyle: acc.ownerStyle,
       ownerTitle: acc.ownerTitle,
       lastSeenAtMs: acc.lastUsedAtMs,
@@ -2130,6 +2252,7 @@ export function collectDiscoveredUsers(params: {
       avatarUrl: m.senderAvatarUrl,
       source: m.senderId === AI_FRIEND_USER_ID ? 'ai' : 'message',
       isOwner: isEffectiveOwner(m.senderIsOwner, m.senderOwnerEpoch),
+      isVip: Boolean(m.senderIsVip),
       ownerStyle: m.senderOwnerStyle,
       ownerTitle: m.senderOwnerTitle,
       roomId: m.roomId,
@@ -2152,10 +2275,12 @@ export function collectDiscoveredUsers(params: {
       nickname: profile.nickname,
       avatarUrl: profile.avatarUrl,
       statusMessage: profile.statusMessage,
-      source: profile.userId === AI_FRIEND_USER_ID ? 'ai' : 'room',
+      source: profile.userId === AI_FRIEND_USER_ID ? 'ai' : 'directory',
       isOwner: isEffectiveOwner(profile.isOwner, profile.ownerEpoch),
+      isVip: Boolean(profile.isVip),
       ownerStyle: profile.ownerStyle,
       ownerTitle: profile.ownerTitle,
+      lastSeenAtMs: profile.updatedAtMs ?? 0,
     });
   }
 
@@ -2163,14 +2288,55 @@ export function collectDiscoveredUsers(params: {
     if (u.userId === selfProfile.userId) return 0;
     if (u.isOnlineInRoom) return 1;
     if (u.isOwner) return 2;
-    if (u.source === 'friend') return 3;
-    if (u.userId.startsWith('u_')) return 4;
-    return 5;
+    if (u.isVip) return 3;
+    if (u.source === 'friend') return 4;
+    if (u.userId.startsWith('u_')) return 5;
+    return 6;
   };
 
   return Array.from(map.values()).sort(
     (a, b) => priority(a) - priority(b) || b.lastSeenAtMs - a.lastSeenAtMs || a.userId.localeCompare(b.userId)
   );
+}
+
+export type DirectoryRoleFilter = 'all' | 'online' | 'owner' | 'vip' | 'not_friend';
+
+export function filterDirectoryUsers(params: {
+  users: ReadonlyArray<DiscoveredUserEntry>;
+  query: string;
+  roleFilter: DirectoryRoleFilter;
+  friendIds: ReadonlySet<string> | ReadonlyArray<string>;
+  canViewUserIds: boolean;
+}): DiscoveredUserEntry[] {
+  const { users, query, roleFilter, friendIds, canViewUserIds } = params;
+  const friendSet = friendIds instanceof Set ? friendIds : new Set(friendIds);
+  const q = query.trim().toLowerCase();
+
+  return users.filter((u) => {
+    if (roleFilter === 'online' && !u.isOnlineInRoom) return false;
+    if (roleFilter === 'owner' && !u.isOwner) return false;
+    if (roleFilter === 'vip' && (!u.isVip || u.isOwner)) return false;
+    if (roleFilter === 'not_friend' && friendSet.has(u.userId)) return false;
+
+    if (!q) return true;
+    const matchName = u.nickname.toLowerCase().includes(q);
+    const matchStatus = u.statusMessage.toLowerCase().includes(q);
+    const matchId = canViewUserIds && u.userId.toLowerCase().includes(q);
+    return matchName || matchStatus || matchId;
+  });
+}
+
+export function formatRelativeActiveTime(ms: number, nowMs: number = Date.now()): string {
+  if (!ms || ms <= 0) return '登録済み';
+  const diff = Math.max(0, nowMs - ms);
+  if (diff <= ROOM_PRESENCE_ONLINE_WINDOW_MS) return 'オンライン';
+  const mins = Math.floor(diff / 60_000);
+  if (mins < 60) return `${Math.max(1, mins)}分前`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}時間前`;
+  const days = Math.floor(hrs / 24);
+  if (days < 7) return `${days}日前`;
+  return formatRoomListTime(ms, nowMs);
 }
 
 // --- Message Edit, Folder Tabs, Bookmarks, Notification Inbox & AI Utilities ---
@@ -2580,3 +2746,249 @@ export function recordImageSendTimestamp(nowMs: number = Date.now()): number[] {
   return next;
 }
 
+// --- Rich Text Formatting, Slash Commands, Roulette & Room Analytics ---
+
+export type FormattedMessageSegment =
+  | { kind: 'codeblock'; code: string; lang?: string }
+  | { kind: 'inlinecode'; value: string }
+  | { kind: 'bold'; value: string }
+  | { kind: 'strike'; value: string }
+  | { kind: 'mention'; value: string }
+  | { kind: 'url'; value: string }
+  | { kind: 'text'; value: string };
+
+const INLINE_FORMAT_REGEX =
+  /(`[^`\n]{1,300}`|\*\*[^*\n]{1,300}\*\*|~~[^~\n]{1,300}~~|@[A-Za-z0-9_\-\u3040-\u30FF\u4E00-\u9FFF\u3005\uFF66-\uFF9F]{1,30})/g;
+
+function parseInlineSegmentsFromText(chunk: string): FormattedMessageSegment[] {
+  if (!chunk) return [];
+  const urlParts = splitTextWithUrls(chunk);
+  const result: FormattedMessageSegment[] = [];
+
+  for (const part of urlParts) {
+    if (part.type === 'url') {
+      result.push({ kind: 'url', value: part.value });
+      continue;
+    }
+    const text = part.value;
+    let lastIdx = 0;
+    const regex = new RegExp(INLINE_FORMAT_REGEX.source, 'g');
+    let match: RegExpExecArray | null;
+    while ((match = regex.exec(text)) !== null) {
+      if (match.index > lastIdx) {
+        result.push({ kind: 'text', value: text.slice(lastIdx, match.index) });
+      }
+      const token = match[0];
+      if (token.startsWith('`') && token.endsWith('`') && token.length >= 3) {
+        result.push({ kind: 'inlinecode', value: token.slice(1, -1) });
+      } else if (token.startsWith('**') && token.endsWith('**') && token.length >= 5) {
+        result.push({ kind: 'bold', value: token.slice(2, -2) });
+      } else if (token.startsWith('~~') && token.endsWith('~~') && token.length >= 5) {
+        result.push({ kind: 'strike', value: token.slice(2, -2) });
+      } else if (token.startsWith('@') && token.length >= 2) {
+        result.push({ kind: 'mention', value: token });
+      } else {
+        result.push({ kind: 'text', value: token });
+      }
+      lastIdx = match.index + token.length;
+    }
+    if (lastIdx < text.length) {
+      result.push({ kind: 'text', value: text.slice(lastIdx) });
+    }
+  }
+
+  return result;
+}
+
+export function parseFormattedMessageSegments(text: string): FormattedMessageSegment[] {
+  if (!text) return [];
+  const result: FormattedMessageSegment[] = [];
+  const codeBlockRegex = /```([a-zA-Z0-9_-]{0,20})?\n?([\s\S]*?)```/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = codeBlockRegex.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      result.push(...parseInlineSegmentsFromText(text.slice(lastIndex, match.index)));
+    }
+    const code = (match[2] ?? '').replace(/^\n+|\n+$/g, '');
+    if (code) {
+      result.push({
+        kind: 'codeblock',
+        lang: match[1]?.trim() || undefined,
+        code,
+      });
+    }
+    lastIndex = match.index + match[0].length;
+  }
+
+  if (lastIndex < text.length) {
+    result.push(...parseInlineSegmentsFromText(text.slice(lastIndex)));
+  }
+
+  return result;
+}
+
+export interface SlashCommandHint {
+  command: string;
+  usage: string;
+  description: string;
+  fillText: string;
+}
+
+export const SLASH_COMMAND_HINTS: ReadonlyArray<SlashCommandHint> = [
+  { command: '/dice', usage: '/dice [面数]', description: 'サイコロを振る（例: /dice 100）', fillText: '/dice 6' },
+  { command: '/coin', usage: '/coin', description: 'コイントス（表 / 裏）', fillText: '/coin' },
+  { command: '/omikuji', usage: '/omikuji', description: 'おみくじを引く', fillText: '/omikuji' },
+  { command: '/roulette', usage: '/roulette A,B,C', description: '候補からランダム抽選', fillText: '/roulette ラーメン,焼肉,寿司' },
+  { command: '/shrug', usage: '/shrug', description: '¯\\_(ツ)_/¯ を送信', fillText: '/shrug' },
+];
+
+const OMIKUJI_FORTUNES = [
+  '大吉 ✨ — 今日は最高のラッキーデー！',
+  '中吉 🌟 — 嬉しいニュースが届きそう！',
+  '小吉 🍀 — 穏やかで実りある一日になりそう',
+  '吉 😊 — コツコツ進めると良い結果に！',
+  '末吉 ☕ — 深呼吸してマイペースにいこう',
+] as const;
+
+export function executeSlashCommand(
+  input: string,
+  randFn: () => number = Math.random
+): { handled: boolean; outputText?: string; error?: string } {
+  const trimmed = input.trim();
+  if (!trimmed.startsWith('/')) return { handled: false };
+
+  const spaceIdx = trimmed.indexOf(' ');
+  const cmd = (spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx)).toLowerCase();
+  const arg = spaceIdx === -1 ? '' : trimmed.slice(spaceIdx + 1).trim();
+  const r = Math.min(0.999999999, Math.max(0, randFn()));
+
+  if (cmd === '/dice') {
+    let sides = 6;
+    if (arg) {
+      const parsed = Number.parseInt(arg, 10);
+      if (!Number.isFinite(parsed) || parsed < 2 || parsed > 1000) {
+        return { handled: true, error: '/dice の面数は 2〜1000 の数字で指定してください' };
+      }
+      sides = parsed;
+    }
+    const rolled = Math.floor(r * sides) + 1;
+    return { handled: true, outputText: `🎲 サイコロ(1〜${sides}): **${rolled}**` };
+  }
+
+  if (cmd === '/coin') {
+    const face = r < 0.5 ? '表' : '裏';
+    return { handled: true, outputText: `🪙 コイントス: **${face}**` };
+  }
+
+  if (cmd === '/omikuji') {
+    const fortune = OMIKUJI_FORTUNES[Math.floor(r * OMIKUJI_FORTUNES.length)] ?? OMIKUJI_FORTUNES[0];
+    return { handled: true, outputText: `⛩️ おみくじ結果: **${fortune}**` };
+  }
+
+  if (cmd === '/shrug') {
+    return { handled: true, outputText: '¯\\_(ツ)_/¯' };
+  }
+
+  if (cmd === '/roulette') {
+    const picked = spinRouletteChoice(
+      arg.split(/[\s,、/]+/).map((s) => s.trim()).filter(Boolean),
+      () => r
+    );
+    if (!picked) {
+      return {
+        handled: true,
+        error: '候補を2つ以上指定してください（例: /roulette ラーメン,焼肉,寿司）',
+      };
+    }
+    return {
+      handled: true,
+      outputText: `🎯 ルーレット抽選（${picked.total}候補）→ **${picked.winner}** が選ばれました！`,
+    };
+  }
+
+  return { handled: false };
+}
+
+export function spinRouletteChoice(
+  options: ReadonlyArray<string>,
+  randFn: () => number = Math.random
+): { winner: string; index: number; total: number } | null {
+  const clean = options.map((o) => o.trim()).filter((o) => o.length > 0);
+  if (clean.length < 2) return null;
+  const r = Math.min(0.999999999, Math.max(0, randFn()));
+  const index = Math.floor(r * clean.length);
+  return {
+    winner: clean[index] ?? clean[0],
+    index,
+    total: clean.length,
+  };
+}
+
+export interface RoomConversationStats {
+  totalMessages: number;
+  textCount: number;
+  imageCount: number;
+  stickerCount: number;
+  voiceCount: number;
+  reactionCount: number;
+  activeSendersCount: number;
+  topSpeakers: Array<{
+    senderId: string;
+    senderName: string;
+    count: number;
+    percent: number;
+  }>;
+}
+
+export function computeRoomStats(
+  messages: ReadonlyArray<Pick<ChatMessage, 'senderId' | 'senderName' | 'type' | 'reactions'>>
+): RoomConversationStats {
+  let textCount = 0;
+  let imageCount = 0;
+  let stickerCount = 0;
+  let voiceCount = 0;
+  let reactionCount = 0;
+  const speakerMap = new Map<string, { senderId: string; senderName: string; count: number }>();
+
+  for (const m of messages) {
+    if (m.type === 'text') textCount += 1;
+    else if (m.type === 'image') imageCount += 1;
+    else if (m.type === 'sticker') stickerCount += 1;
+    else if (m.type === 'voice') voiceCount += 1;
+
+    reactionCount += Object.keys(m.reactions || {}).length;
+    const prev = speakerMap.get(m.senderId);
+    if (prev) {
+      prev.count += 1;
+      if (m.senderName) prev.senderName = m.senderName;
+    } else {
+      speakerMap.set(m.senderId, {
+        senderId: m.senderId,
+        senderName: m.senderName || m.senderId,
+        count: 1,
+      });
+    }
+  }
+
+  const totalMessages = messages.length;
+  const topSpeakers = Array.from(speakerMap.values())
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 5)
+    .map((s) => ({
+      ...s,
+      percent: totalMessages > 0 ? Math.round((s.count / totalMessages) * 100) : 0,
+    }));
+
+  return {
+    totalMessages,
+    textCount,
+    imageCount,
+    stickerCount,
+    voiceCount,
+    reactionCount,
+    activeSendersCount: speakerMap.size,
+    topSpeakers,
+  };
+}

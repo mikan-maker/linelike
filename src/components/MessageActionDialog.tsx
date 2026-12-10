@@ -3,15 +3,18 @@ import {
   Ban,
   Bookmark,
   Check,
+  CheckSquare,
   Copy,
   Crown,
   Eye,
   Forward,
   Languages,
+  ListChecks,
   Loader2,
   MessageCircle,
   Pencil,
   Pin,
+  Plus,
   Reply,
   Sparkles,
   Star,
@@ -21,6 +24,7 @@ import {
 } from 'lucide-react';
 import { translateOrExplainMessage } from '../services/aiService';
 import {
+  EXTENDED_REACTION_EMOJIS,
   OWNER_REACTION_EMOJIS,
   REACTION_EMOJIS,
   type ChatMessage,
@@ -48,6 +52,8 @@ interface MessageActionDialogProps {
   onPin: (message: ChatMessage) => void;
   onForward: (message: ChatMessage) => void;
   onSaveToKeep?: (message: ChatMessage) => void;
+  onAddToTodoNote?: (message: ChatMessage) => void;
+  onEnterSelectionMode?: (message: ChatMessage) => void;
   onCopyText: (text: string) => void;
   onUnsend: (message: ChatMessage) => void;
   onClose: () => void;
@@ -73,6 +79,8 @@ export function MessageActionDialog({
   onPin,
   onForward,
   onSaveToKeep,
+  onAddToTodoNote,
+  onEnterSelectionMode,
   onCopyText,
   onUnsend,
   onClose,
@@ -81,6 +89,7 @@ export function MessageActionDialog({
   const [editDraft, setEditDraft] = useState('');
   const [isSavingEdit, setIsSavingEdit] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
+  const [showMoreReactions, setShowMoreReactions] = useState(false);
 
   const [isTranslating, setIsTranslating] = useState(false);
   const [translationResult, setTranslationResult] = useState<string | null>(null);
@@ -91,6 +100,7 @@ export function MessageActionDialog({
     setEditDraft(message?.text ?? '');
     setIsSavingEdit(false);
     setEditError(null);
+    setShowMoreReactions(false);
     setIsTranslating(false);
     setTranslationResult(null);
     setTranslationLabel('');
@@ -186,6 +196,7 @@ export function MessageActionDialog({
                   <OwnerName
                     name={message.senderName}
                     isOwner={message.senderIsOwner}
+                    isVip={Boolean(message.senderIsVip)}
                     ownerStyle={message.senderOwnerStyle}
                     ownerTitle={message.senderOwnerTitle}
                     compactBadge
@@ -311,7 +322,45 @@ export function MessageActionDialog({
                   </button>
                 );
               })}
+              <button
+                type="button"
+                onClick={() => setShowMoreReactions((prev) => !prev)}
+                aria-label="その他の絵文字リアクションを開く"
+                aria-expanded={showMoreReactions}
+                data-testid="toggle-extended-reactions-btn"
+                className={`w-9 h-9 rounded-full flex items-center justify-center border transition-colors cursor-pointer ${
+                  showMoreReactions
+                    ? 'bg-slate-900 text-white border-slate-900'
+                    : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                }`}
+              >
+                <Plus className="w-4 h-4" aria-hidden="true" />
+              </button>
             </div>
+            {showMoreReactions && (
+              <div
+                data-testid="extended-reactions-grid"
+                className="grid grid-cols-8 gap-1 pt-2 border-t border-slate-200/70"
+              >
+                {EXTENDED_REACTION_EMOJIS.map((emoji) => {
+                  const active = myCurrentEmoji === emoji;
+                  return (
+                    <button
+                      key={emoji}
+                      type="button"
+                      onClick={() => onReact(message, emoji)}
+                      aria-label={`リアクション ${emoji}`}
+                      aria-pressed={active}
+                      className={`h-9 rounded-lg text-lg flex items-center justify-center transition-transform hover:scale-110 cursor-pointer ${
+                        active ? 'bg-[#06C755]/20 ring-2 ring-[#06C755]' : 'hover:bg-white'
+                      }`}
+                    >
+                      {emoji}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
             {viewerIsOwner && (
               <div className="pt-1.5 border-t border-amber-200/60">
                 <p className="text-[10px] font-bold text-amber-800 px-1 mb-1">
@@ -486,6 +535,30 @@ export function MessageActionDialog({
               >
                 <Bookmark className="w-4 h-4 text-[#06C755]" aria-hidden="true" />
                 <span>Keepメモに保存</span>
+              </button>
+            )}
+
+            {onAddToTodoNote && (
+              <button
+                type="button"
+                onClick={() => onAddToTodoNote(message)}
+                data-testid="add-to-todo-note-btn"
+                className="w-full min-h-[44px] px-4 rounded-xl flex items-center gap-3 text-sm font-medium text-slate-800 hover:bg-slate-100 transition-colors cursor-pointer"
+              >
+                <ListChecks className="w-4 h-4 text-emerald-600" aria-hidden="true" />
+                <span>共有ノートのToDoに追加</span>
+              </button>
+            )}
+
+            {onEnterSelectionMode && (
+              <button
+                type="button"
+                onClick={() => onEnterSelectionMode(message)}
+                data-testid="enter-selection-mode-btn"
+                className="w-full min-h-[44px] px-4 rounded-xl flex items-center gap-3 text-sm font-medium text-slate-800 hover:bg-slate-100 transition-colors cursor-pointer"
+              >
+                <CheckSquare className="w-4 h-4 text-sky-600" aria-hidden="true" />
+                <span>メッセージを選択（一括操作）</span>
               </button>
             )}
 

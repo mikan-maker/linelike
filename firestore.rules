@@ -21,12 +21,13 @@ service cloud.firestore {
 
     function isValidUserProfile(data) {
       return data.keys().hasAll(['userId', 'nickname', 'statusMessage', 'avatarUrl', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['userId', 'nickname', 'statusMessage', 'avatarUrl', 'isOwner', 'ownerStyle', 'ownerTitle', 'ownerEpoch', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'nickname', 'statusMessage', 'avatarUrl', 'isOwner', 'isVip', 'ownerStyle', 'ownerTitle', 'ownerEpoch', 'createdAt', 'updatedAt'])
         && isValidId(data.userId)
         && data.nickname is string && data.nickname.size() >= 1 && data.nickname.size() <= 40
         && data.statusMessage is string && data.statusMessage.size() <= 100
         && data.avatarUrl is string && data.avatarUrl.size() <= 180000
         && (!('isOwner' in data) || data.isOwner is bool)
+        && (!('isVip' in data) || data.isVip is bool)
         && (!('ownerStyle' in data) || (data.ownerStyle is string && data.ownerStyle.size() <= 32))
         && (!('ownerTitle' in data) || (data.ownerTitle is string && data.ownerTitle.size() <= 24))
         && (!('ownerEpoch' in data) || (data.ownerEpoch is number && data.ownerEpoch >= 0 && data.ownerEpoch <= 1000))
@@ -36,13 +37,14 @@ service cloud.firestore {
 
     function isValidFriendEntry(data) {
       return data.keys().hasAll(['friendId', 'ownerId', 'nickname', 'statusMessage', 'avatarUrl', 'roomId', 'addedAt'])
-        && data.keys().hasOnly(['friendId', 'ownerId', 'nickname', 'statusMessage', 'avatarUrl', 'isOwner', 'ownerStyle', 'ownerTitle', 'ownerEpoch', 'roomId', 'addedAt'])
+        && data.keys().hasOnly(['friendId', 'ownerId', 'nickname', 'statusMessage', 'avatarUrl', 'isOwner', 'isVip', 'ownerStyle', 'ownerTitle', 'ownerEpoch', 'roomId', 'addedAt'])
         && isValidId(data.friendId)
         && isValidId(data.ownerId)
         && data.nickname is string && data.nickname.size() >= 1 && data.nickname.size() <= 40
         && data.statusMessage is string && data.statusMessage.size() <= 100
         && data.avatarUrl is string && data.avatarUrl.size() <= 180000
         && (!('isOwner' in data) || data.isOwner is bool)
+        && (!('isVip' in data) || data.isVip is bool)
         && (!('ownerStyle' in data) || (data.ownerStyle is string && data.ownerStyle.size() <= 32))
         && (!('ownerTitle' in data) || (data.ownerTitle is string && data.ownerTitle.size() <= 24))
         && (!('ownerEpoch' in data) || (data.ownerEpoch is number && data.ownerEpoch >= 0 && data.ownerEpoch <= 1000))
@@ -143,7 +145,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'id', 'roomId', 'senderId', 'senderName', 'senderAvatarUrl',
-          'senderIsOwner', 'senderOwnerStyle', 'senderOwnerTitle', 'senderOwnerEpoch',
+          'senderIsOwner', 'senderIsVip', 'senderOwnerStyle', 'senderOwnerTitle', 'senderOwnerEpoch',
           'type', 'text', 'imageUrl', 'stickerId',
           'audioUrl', 'audioDurationSec', 'ttlSeconds', 'expireAtMs',
           'replyTo', 'reactions', 'readBy', 'editedAtMs', 'createdAt', 'updatedAt'
@@ -154,6 +156,7 @@ service cloud.firestore {
         && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 40
         && data.senderAvatarUrl is string && data.senderAvatarUrl.size() <= 180000
         && (!('senderIsOwner' in data) || data.senderIsOwner is bool)
+        && (!('senderIsVip' in data) || data.senderIsVip is bool)
         && (!('senderOwnerStyle' in data) || (data.senderOwnerStyle is string && data.senderOwnerStyle.size() <= 32))
         && (!('senderOwnerTitle' in data) || (data.senderOwnerTitle is string && data.senderOwnerTitle.size() <= 24))
         && (!('senderOwnerEpoch' in data) || (data.senderOwnerEpoch is number && data.senderOwnerEpoch >= 0 && data.senderOwnerEpoch <= 1000))
@@ -310,12 +313,13 @@ service cloud.firestore {
 
     function isValidRoomPresence(data) {
       return data.keys().hasAll(['userId', 'roomId', 'nickname', 'avatarUrl', 'lastActiveAtMs', 'updatedAt'])
-        && data.keys().hasOnly(['userId', 'roomId', 'nickname', 'avatarUrl', 'isOwner', 'ownerStyle', 'ownerTitle', 'ownerEpoch', 'lastActiveAtMs', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'roomId', 'nickname', 'avatarUrl', 'isOwner', 'isVip', 'ownerStyle', 'ownerTitle', 'ownerEpoch', 'lastActiveAtMs', 'updatedAt'])
         && isValidId(data.userId)
         && isValidId(data.roomId)
         && data.nickname is string && data.nickname.size() >= 1 && data.nickname.size() <= 40
         && data.avatarUrl is string && data.avatarUrl.size() <= 180000
         && (!('isOwner' in data) || data.isOwner is bool)
+        && (!('isVip' in data) || data.isVip is bool)
         && (!('ownerStyle' in data) || (data.ownerStyle is string && data.ownerStyle.size() <= 32))
         && (!('ownerTitle' in data) || (data.ownerTitle is string && data.ownerTitle.size() <= 24))
         && (!('ownerEpoch' in data) || (data.ownerEpoch is number && data.ownerEpoch >= 0 && data.ownerEpoch <= 1000))
@@ -325,7 +329,7 @@ service cloud.firestore {
 
     match /users/{userId} {
       allow get: if isValidId(userId);
-      allow list: if false;
+      allow list: if isValidId(resource.data.userId);
 
       allow create: if isValidId(userId)
         && isValidUserProfile(incoming())
@@ -338,7 +342,7 @@ service cloud.firestore {
         && incoming().userId == existing().userId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['nickname', 'statusMessage', 'avatarUrl', 'isOwner', 'ownerStyle', 'ownerTitle', 'ownerEpoch', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['nickname', 'statusMessage', 'avatarUrl', 'isOwner', 'isVip', 'ownerStyle', 'ownerTitle', 'ownerEpoch', 'updatedAt']);
 
       allow delete: if false;
 
@@ -361,7 +365,7 @@ service cloud.firestore {
           && incoming().friendId == existing().friendId
           && incoming().roomId == existing().roomId
           && incoming().addedAt == existing().addedAt
-          && incoming().diff(existing()).affectedKeys().hasOnly(['nickname', 'statusMessage', 'avatarUrl', 'isOwner', 'ownerStyle', 'ownerTitle', 'ownerEpoch']);
+          && incoming().diff(existing()).affectedKeys().hasOnly(['nickname', 'statusMessage', 'avatarUrl', 'isOwner', 'isVip', 'ownerStyle', 'ownerTitle', 'ownerEpoch']);
 
         allow delete: if isValidId(userId) && isValidId(friendId);
       }
@@ -683,7 +687,7 @@ service cloud.firestore {
           && incoming().roomId == existing().roomId
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly([
-            'nickname', 'avatarUrl', 'isOwner', 'ownerStyle', 'ownerTitle', 'ownerEpoch', 'lastActiveAtMs', 'updatedAt'
+            'nickname', 'avatarUrl', 'isOwner', 'isVip', 'ownerStyle', 'ownerTitle', 'ownerEpoch', 'lastActiveAtMs', 'updatedAt'
           ]);
         allow delete: if isValidId(roomId) && isValidId(presenceUserId);
       }

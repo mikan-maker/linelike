@@ -38,6 +38,8 @@ import {
   OWNER_STYLES,
   removeRecentAccount,
   sanitizeOwnerTitle,
+  STATUS_MESSAGE_PRESETS,
+  type ChatBubbleDensity,
   type ChatFontSize,
   type ChatPreferences,
   type ChatUserProfile,
@@ -60,7 +62,7 @@ import {
 } from '../utils/notifications';
 import { shouldAutoResubscribePushStatus } from '../utils/pushHelpers';
 import { Avatar } from './Avatar';
-import { OwnerBadgeChip, OwnerName } from './OwnerBadge';
+import { OwnerBadgeChip, OwnerName, VipBadgeChip } from './OwnerBadge';
 import { PWAInstallButton, PWAInstallGuideModal } from './PWAInstallButton';
 
 interface SettingsTabProps {
@@ -79,7 +81,7 @@ interface SettingsTabProps {
   onUpdateOwnerPrefs: (next: OwnerPreferences) => Promise<void>;
   onOpenOwnerConsole: () => void;
   onUnlockVip: (password: string) => Promise<boolean>;
-  onRevokeVip: () => void;
+  onRevokeVip: () => void | Promise<void>;
   onUpdateVipPrefs: (next: VipPreferences) => void;
   onTriggerTestInAppBanner?: () => void;
   unreadTalkCount?: number;
@@ -458,7 +460,15 @@ export function SettingsTab({
 
         {/* Profile Editor */}
         <section className="space-y-4">
-          <div className="flex items-center gap-4">
+          <div
+            className={`rounded-2xl p-3.5 flex items-center gap-4 transition-all ${
+              ownerPrefs.isOwner
+                ? 'bg-gradient-to-br from-slate-950 via-slate-900 to-amber-950 border border-amber-400/60 shadow-xl text-white'
+                : vipPrefs.isVip
+                  ? 'bg-gradient-to-br from-sky-900 via-blue-900 to-indigo-950 border border-sky-400/50 shadow-md text-white'
+                  : ''
+            }`}
+          >
             <div className="relative">
               <Avatar
                 name={nickname || profile.nickname}
@@ -466,6 +476,7 @@ export function SettingsTab({
                 avatarUrl={avatarUrl}
                 size="xl"
                 isOwner={ownerPrefs.isOwner}
+                isVip={vipPrefs.isVip}
                 ownerStyle={ownerPrefs.ownerStyle}
               />
               <input
@@ -489,11 +500,17 @@ export function SettingsTab({
               <OwnerName
                 name={nickname || profile.nickname}
                 isOwner={ownerPrefs.isOwner}
+                isVip={vipPrefs.isVip}
                 ownerStyle={ownerPrefs.ownerStyle}
                 ownerTitle={ownerPrefs.ownerTitle}
+                onDarkBg={ownerPrefs.isOwner || vipPrefs.isVip}
                 className="text-base font-bold text-slate-900"
               />
-              <p className="text-xs text-slate-500 mt-0.5">
+              <p
+                className={`text-xs mt-0.5 ${
+                  ownerPrefs.isOwner || vipPrefs.isVip ? 'text-white/80' : 'text-slate-500'
+                }`}
+              >
                 アイコンや名前は友達の一覧やトークにも反映されます
               </p>
             </div>
@@ -527,6 +544,36 @@ export function SettingsTab({
                 placeholder="例: カフェで作業中"
                 className="w-full min-h-[44px] rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-sm text-slate-900 focus:border-[#06C755] focus:bg-white focus:outline-none"
               />
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                {STATUS_MESSAGE_PRESETS.map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    data-testid={`status-preset-${preset}`}
+                    onClick={async () => {
+                      setStatusMessage(preset);
+                      try {
+                        await onUpdateProfile({
+                          ...profile,
+                          nickname: nickname.trim() || profile.nickname,
+                          statusMessage: preset,
+                          avatarUrl,
+                        });
+                        setFeedback({ type: 'ok', text: `ステータスを「${preset}」に変更しました` });
+                      } catch {
+                        // Allow manual save fallback
+                      }
+                    }}
+                    className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer ${
+                      statusMessage === preset
+                        ? 'bg-[#06C755]/15 border-[#06C755] text-[#059642]'
+                        : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                    }`}
+                  >
+                    {preset}
+                  </button>
+                ))}
+              </div>
             </div>
 
             <button
@@ -862,6 +909,42 @@ export function SettingsTab({
             </div>
           </div>
 
+          {/* Bubble Density */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-xs font-semibold text-slate-700">
+              <span>トーク表示密度</span>
+              <span className="text-[11px] font-normal text-slate-500">
+                コンパクトで1画面の表示件数を増やします
+              </span>
+            </div>
+            <div className="grid grid-cols-2 gap-1.5 bg-slate-100 p-1 rounded-xl">
+              {([
+                { id: 'standard', label: '標準（ゆったり）' },
+                { id: 'compact', label: 'コンパクト' },
+              ] as Array<{ id: ChatBubbleDensity; label: string }>).map((opt) => {
+                const active = preferences.bubbleDensity === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    data-testid={`bubble-density-${opt.id}`}
+                    onClick={() =>
+                      onUpdatePreferences({ ...preferences, bubbleDensity: opt.id })
+                    }
+                    aria-pressed={active}
+                    className={`min-h-[34px] rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                      active
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           {/* Toggle rows */}
           <div className="space-y-3">
             <div className="flex items-center justify-between gap-3">
@@ -1077,12 +1160,14 @@ export function SettingsTab({
                             avatarUrl={acc.avatarUrl}
                             size="sm"
                             isOwner={acc.isOwner}
+                            isVip={acc.isVip}
                             ownerStyle={acc.ownerStyle}
                           />
                           <div className="min-w-0 flex-1">
                             <OwnerName
                               name={acc.nickname}
                               isOwner={acc.isOwner}
+                              isVip={acc.isVip}
                               ownerStyle={acc.ownerStyle}
                               ownerTitle={acc.ownerTitle}
                               compactBadge
@@ -1171,7 +1256,7 @@ export function SettingsTab({
           )}
         </section>
 
-        {/* VIP Authentication (Code Viewer Only — strictly separated from Owner) */}
+        {/* VIP Authentication (Code Viewer + Fixed VIP Decoration — strictly separated from Owner) */}
         <section
           data-testid="vip-settings-section"
           className="pt-4 border-t border-slate-100 space-y-3"
@@ -1180,14 +1265,10 @@ export function SettingsTab({
             <div className="flex items-center gap-2 min-w-0">
               <Eye className="w-4 h-4 text-sky-600 shrink-0" aria-hidden="true" />
               <h2 className="text-sm font-bold text-slate-900">
-                VIP認証（相手のコード閲覧専用）
+                VIP認証（コード閲覧・VIP装飾）
               </h2>
             </div>
-            {vipPrefs.isVip && (
-              <span className="px-2 py-0.5 rounded-md bg-sky-100 text-sky-800 border border-sky-200 text-[10px] font-extrabold shrink-0">
-                VIP 有効
-              </span>
-            )}
+            {vipPrefs.isVip && <VipBadgeChip />}
           </div>
 
           {!vipPrefs.isVip ? (
@@ -1206,7 +1287,7 @@ export function SettingsTab({
                     setVipPasswordInput('');
                     setFeedback({
                       type: 'ok',
-                      text: 'VIPモードを有効化しました！相手の u_... コードを閲覧できます',
+                      text: 'VIPモードを有効化しました！💎 VIP装飾と相手の u_... コード閲覧が解放されました',
                     });
                   } else {
                     setFeedback({ type: 'err', text: 'VIPパスワードが正しくありません' });
@@ -1218,7 +1299,7 @@ export function SettingsTab({
               className="rounded-2xl bg-slate-50 border border-slate-200 p-3.5 space-y-2.5"
             >
               <p className="text-xs text-slate-600 leading-relaxed">
-                VIPパスワードを入力すると、相手の <code className="font-mono text-sky-700">u_...</code> コード（ユーザーID）を閲覧できるようになります。※オーナー装飾や管理・BAN機能は付与されません。
+                VIPパスワードを入力すると、サファイア色の <code className="font-mono text-sky-700">💎 VIP</code> 装飾と相手の <code className="font-mono text-sky-700">u_...</code> コード閲覧が有効になります。※オーナー管理・BAN機能は付与されず、VIP表記は変更できません。
               </p>
               <label
                 htmlFor="vip-password-input"
@@ -1258,37 +1339,41 @@ export function SettingsTab({
                 <button
                   type="submit"
                   disabled={isUnlockingVip}
-                  className="min-h-[40px] px-4 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:opacity-50 text-white text-xs font-extrabold cursor-pointer shrink-0 shadow-xs"
+                  className="min-h-[40px] px-4 rounded-xl bg-gradient-to-r from-sky-500 to-indigo-500 hover:opacity-95 disabled:opacity-50 text-white text-xs font-extrabold cursor-pointer shrink-0 shadow-xs"
                 >
                   {isUnlockingVip ? '確認中...' : 'VIP認証'}
                 </button>
               </div>
             </form>
           ) : (
-            <div className="rounded-2xl bg-sky-50 border border-sky-200 p-3.5 space-y-3">
+            <div className="rounded-2xl bg-gradient-to-br from-sky-900 via-blue-900 to-indigo-950 border border-sky-400/50 p-4 text-white space-y-3 shadow-md">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 min-w-0">
-                  <Eye className="w-4 h-4 text-sky-700 shrink-0" aria-hidden="true" />
-                  <span className="text-xs font-extrabold text-sky-950">
-                    VIPコード閲覧モード有効（ID閲覧のみ）
+                  <VipBadgeChip />
+                  <span className="text-xs font-extrabold text-sky-100 truncate">
+                    サファイアVIP装飾・コード閲覧有効
                   </span>
                 </div>
                 <button
                   type="button"
-                  onClick={onRevokeVip}
-                  className="min-h-[28px] px-2.5 rounded-lg bg-white hover:bg-sky-100 border border-sky-200 text-[11px] font-semibold text-sky-900 flex items-center gap-1 cursor-pointer shrink-0"
+                  onClick={() => void onRevokeVip()}
+                  className="min-h-[28px] px-2.5 rounded-lg bg-white/15 hover:bg-white/25 border border-sky-200/30 text-[11px] font-semibold text-white flex items-center gap-1 cursor-pointer shrink-0"
                 >
                   <LogOut className="w-3 h-3" aria-hidden="true" />
                   <span>解除</span>
                 </button>
               </div>
 
-              <div className="flex items-center justify-between gap-3 pt-2 border-t border-sky-200/70">
+              <p className="text-[11px] text-sky-100/85 bg-white/10 rounded-xl px-3 py-2 leading-relaxed">
+                「VIP」バッジ表示はシステム固定のため文言やデザイン変更はできません（オーナー認証中はオーナー装飾が優先表示されます）。
+              </p>
+
+              <div className="flex items-center justify-between gap-3 pt-2 border-t border-sky-300/25">
                 <div className="min-w-0">
-                  <p className="text-xs font-semibold text-slate-900">
+                  <p className="text-xs font-semibold text-white">
                     一覧・トーク上に相手の u_... コードを常時表示
                   </p>
-                  <p className="text-[11px] text-slate-500">
+                  <p className="text-[11px] text-sky-100/75">
                     OFF時はメッセージやプロフィールをタップした時のみ確認できます
                   </p>
                 </div>
@@ -1304,7 +1389,7 @@ export function SettingsTab({
                     })
                   }
                   className={`w-11 h-6 rounded-full p-0.5 transition-colors cursor-pointer shrink-0 ${
-                    vipPrefs.showInlineUserIds ? 'bg-sky-600' : 'bg-slate-300'
+                    vipPrefs.showInlineUserIds ? 'bg-sky-400' : 'bg-white/25'
                   }`}
                 >
                   <span
@@ -1414,12 +1499,12 @@ export function SettingsTab({
               </div>
             </form>
           ) : (
-            <div className="rounded-2xl bg-gradient-to-br from-slate-900 via-slate-800 to-amber-950 border border-amber-400/50 p-4 text-white space-y-3.5 shadow-md">
+            <div className="rounded-2xl bg-gradient-to-br from-slate-950 via-slate-900 to-amber-950 border-2 border-amber-400/70 p-4 text-white space-y-3.5 shadow-xl">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 min-w-0">
                   <ShieldCheck className="w-4 h-4 text-amber-300 shrink-0" aria-hidden="true" />
-                  <span className="text-xs font-extrabold text-amber-100">
-                    オーナーモード有効（全特権解放中）
+                  <span className="text-xs font-black tracking-wide bg-gradient-to-r from-amber-200 via-yellow-100 to-amber-300 bg-clip-text text-transparent">
+                    ROYAL OWNER EDITION（全特権解放中）
                   </span>
                 </div>
                 <button

@@ -12,6 +12,7 @@ import { OfflineIndicator } from './components/OfflineIndicator';
 import { OwnerConsoleModal, type OwnerConsoleTab } from './components/OwnerConsoleModal';
 import { PassphraseRoomModal } from './components/PassphraseRoomModal';
 import { QrCodeModal } from './components/QrCodeModal';
+import { QuickSwitcherModal } from './components/QuickSwitcherModal';
 import { SettingsTab } from './components/SettingsTab';
 import { TalkRoomScreen } from './components/TalkRoomScreen';
 import { TalksTab } from './components/TalksTab';
@@ -30,6 +31,7 @@ import {
   sendOwnerAnnouncement,
   sendTextMessage,
   subscribeToAllBans,
+  subscribeToAllRegisteredUsers,
   subscribeToCustomStickers,
   subscribeToFriends,
   subscribeToMyRooms,
@@ -186,7 +188,15 @@ function ChatAppContent() {
     }
     return storedPrefs;
   });
-  const [vipPrefs, setVipPrefs] = useState<VipPreferences>(() => loadVipPreferences());
+  const [vipPrefs, setVipPrefs] = useState<VipPreferences>(() => {
+    const storedVip = loadVipPreferences();
+    const storedProfile = loadStoredUserProfile();
+    if (storedProfile?.isVip && !storedVip.isVip) {
+      return saveVipPreferences({ ...storedVip, isVip: true });
+    }
+    return storedVip;
+  });
+  const [allRegisteredUsers, setAllRegisteredUsers] = useState<ChatUserProfile[]>([]);
   const [activeRoomMessages, setActiveRoomMessages] = useState<ChatMessage[]>([]);
   const [activeRoomPresence, setActiveRoomPresence] = useState<RoomPresenceEntry[]>([]);
   const [activeRoomSummary, setActiveRoomSummary] = useState<RoomSummary | null>(null);
@@ -202,6 +212,7 @@ function ChatAppContent() {
   const [isCreateGroupOpen, setIsCreateGroupOpen] = useState(false);
   const [isCreatingGroup, setIsCreatingGroup] = useState(false);
   const [isPassphraseModalOpen, setIsPassphraseModalOpen] = useState(false);
+  const [showQuickSwitcher, setShowQuickSwitcher] = useState(false);
   const [globalToast, setGlobalToast] = useState<string | null>(null);
 
   const [hasWindowFocus, setHasWindowFocus] = useState<boolean>(() =>
@@ -326,6 +337,13 @@ function ChatAppContent() {
       if (active) setMyBanRecord(ban);
     });
 
+    const unsubAllUsers = subscribeToAllRegisteredUsers(
+      (list) => {
+        if (active) setAllRegisteredUsers(list);
+      },
+      (err) => console.warn('Global directory sync error:', err)
+    );
+
     return () => {
       active = false;
       document.removeEventListener('visibilitychange', handleVisibilityResync);
@@ -333,7 +351,40 @@ function ChatAppContent() {
       unsubRooms();
       unsubScheduled();
       unsubMyBan();
+      unsubAllUsers();
     };
+  }, [userProfile]);
+
+  // Keep local profile VIP flag aligned with vipPrefs on startup or reload
+  useEffect(() => {
+    if (!userProfile) return;
+    if (Boolean(userProfile.isVip) !== vipPrefs.isVip) {
+      const normalized = saveUserProfile(userProfile.nickname, {
+        userId: userProfile.userId,
+        statusMessage: userProfile.statusMessage,
+        avatarUrl: userProfile.avatarUrl,
+        isOwner: ownerPrefs.isOwner,
+        isVip: vipPrefs.isVip,
+        ownerEpoch: ownerPrefs.isOwner ? CURRENT_OWNER_EPOCH : undefined,
+        ownerStyle: ownerPrefs.ownerStyle,
+        ownerTitle: ownerPrefs.ownerTitle,
+      });
+      setUserProfile(normalized);
+      void syncUserProfileToCloud(normalized).catch(() => {});
+    }
+  }, [ownerPrefs.isOwner, ownerPrefs.ownerStyle, ownerPrefs.ownerTitle, userProfile, vipPrefs.isVip]);
+
+  // Global Ctrl/Cmd+K keyboard shortcut for Quick Switcher
+  useEffect(() => {
+    if (!userProfile) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setShowQuickSwitcher((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
   }, [userProfile]);
 
   // Subscribe globally to server-stored custom stickers ("みんなのスタンプ")
@@ -655,6 +706,12 @@ function ChatAppContent() {
       showInlineUserIds: ownerPrefs.showInlineUserIds,
     });
     setOwnerPrefs(resetOwner);
+    const resetVip = saveVipPreferences({
+      ...vipPrefs,
+      isVip: false,
+      unlockedAtMs: 0,
+    });
+    setVipPrefs(resetVip);
     setOwnerConsoleState({ open: false, initialTab: 'users', prefillBanTarget: null });
     const profile = saveUserProfile(nickname);
     await syncUserProfileToCloud(profile);
@@ -682,6 +739,11 @@ function ChatAppContent() {
       ownerTitle: cloudProfile.ownerTitle || ownerPrefs.ownerTitle || DEFAULT_OWNER_TITLE,
     });
     setOwnerPrefs(nextOwnerPrefs);
+    const nextVipPrefs = saveVipPreferences({
+      ...vipPrefs,
+      isVip: Boolean(cloudProfile.isVip),
+    });
+    setVipPrefs(nextVipPrefs);
     if (!nextOwnerPrefs.isOwner) {
       setOwnerConsoleState({ open: false, initialTab: 'users', prefillBanTarget: null });
     }
@@ -690,6 +752,7 @@ function ChatAppContent() {
       statusMessage: cloudProfile.statusMessage,
       avatarUrl: cloudProfile.avatarUrl,
       isOwner: nextOwnerPrefs.isOwner,
+      isVip: nextVipPrefs.isVip,
       ownerEpoch: nextOwnerPrefs.isOwner ? CURRENT_OWNER_EPOCH : undefined,
       ownerStyle: nextOwnerPrefs.ownerStyle,
       ownerTitle: nextOwnerPrefs.ownerTitle,
@@ -708,6 +771,7 @@ function ChatAppContent() {
       statusMessage: next.statusMessage,
       avatarUrl: next.avatarUrl,
       isOwner: ownerPrefs.isOwner,
+      isVip: vipPrefs.isVip,
       ownerEpoch: ownerPrefs.isOwner ? CURRENT_OWNER_EPOCH : undefined,
       ownerStyle: ownerPrefs.ownerStyle,
       ownerTitle: ownerPrefs.ownerTitle,
@@ -733,6 +797,7 @@ function ChatAppContent() {
       statusMessage: userProfile.statusMessage,
       avatarUrl: userProfile.avatarUrl,
       isOwner: true,
+      isVip: vipPrefs.isVip,
       ownerEpoch: CURRENT_OWNER_EPOCH,
       ownerStyle: nextOwnerPrefs.ownerStyle,
       ownerTitle: nextOwnerPrefs.ownerTitle,
@@ -757,6 +822,7 @@ function ChatAppContent() {
       statusMessage: userProfile.statusMessage,
       avatarUrl: userProfile.avatarUrl,
       isOwner: false,
+      isVip: vipPrefs.isVip,
       ownerEpoch: undefined,
       ownerStyle: nextOwnerPrefs.ownerStyle,
       ownerTitle: nextOwnerPrefs.ownerTitle,
@@ -775,6 +841,7 @@ function ChatAppContent() {
       statusMessage: userProfile.statusMessage,
       avatarUrl: userProfile.avatarUrl,
       isOwner: savedPrefs.isOwner,
+      isVip: vipPrefs.isVip,
       ownerEpoch: savedPrefs.isOwner ? CURRENT_OWNER_EPOCH : undefined,
       ownerStyle: savedPrefs.ownerStyle,
       ownerTitle: savedPrefs.ownerTitle,
@@ -784,6 +851,7 @@ function ChatAppContent() {
   };
 
   const handleUnlockVip = async (password: string): Promise<boolean> => {
+    if (!userProfile) return false;
     if (!verifyVipPassword(password)) {
       return false;
     }
@@ -793,16 +861,42 @@ function ChatAppContent() {
       unlockedAtMs: Date.now(),
     });
     setVipPrefs(nextVip);
-    setGlobalToast('VIPモード（相手のコード閲覧専用）を有効化しました');
+    const updatedProfile = saveUserProfile(userProfile.nickname, {
+      userId: userProfile.userId,
+      statusMessage: userProfile.statusMessage,
+      avatarUrl: userProfile.avatarUrl,
+      isOwner: ownerPrefs.isOwner,
+      isVip: true,
+      ownerEpoch: ownerPrefs.isOwner ? CURRENT_OWNER_EPOCH : undefined,
+      ownerStyle: ownerPrefs.ownerStyle,
+      ownerTitle: ownerPrefs.ownerTitle,
+    });
+    await syncUserProfileToCloud(updatedProfile);
+    setUserProfile(updatedProfile);
+    setGlobalToast('VIPモード（💎 VIP・コード閲覧専用）を有効化しました');
     return true;
   };
 
-  const handleRevokeVip = () => {
+  const handleRevokeVip = async () => {
     const nextVip = saveVipPreferences({
       ...vipPrefs,
       isVip: false,
     });
     setVipPrefs(nextVip);
+    if (userProfile) {
+      const updatedProfile = saveUserProfile(userProfile.nickname, {
+        userId: userProfile.userId,
+        statusMessage: userProfile.statusMessage,
+        avatarUrl: userProfile.avatarUrl,
+        isOwner: ownerPrefs.isOwner,
+        isVip: false,
+        ownerEpoch: ownerPrefs.isOwner ? CURRENT_OWNER_EPOCH : undefined,
+        ownerStyle: ownerPrefs.ownerStyle,
+        ownerTitle: ownerPrefs.ownerTitle,
+      });
+      await syncUserProfileToCloud(updatedProfile);
+      setUserProfile(updatedProfile);
+    }
     setGlobalToast('VIPモードを解除しました');
   };
 
@@ -1139,6 +1233,7 @@ function ChatAppContent() {
           <TalksTab
             profile={userProfile}
             friends={friends}
+            allUsers={allRegisteredUsers}
             friendAliases={friendAliases}
             rooms={rooms}
             roomReadMap={roomReadMap}
@@ -1149,6 +1244,7 @@ function ChatAppContent() {
             canViewUserIds={canViewUserIds}
             showInlineUserIds={showInlineUserIds}
             onOpenOwnerConsole={() => openOwnerConsole('users')}
+            onOpenQuickSwitcher={() => setShowQuickSwitcher(true)}
             onOpenRoom={(room) =>
               setActiveRoom({
                 roomId: room.roomId,
@@ -1178,6 +1274,7 @@ function ChatAppContent() {
           <FriendsTab
             profile={userProfile}
             friends={friends}
+            allUsers={allRegisteredUsers}
             favoriteFriendIds={favoriteFriendIds}
             friendAliases={friendAliases}
             viewerIsOwner={viewerIsOwner}
@@ -1189,6 +1286,7 @@ function ChatAppContent() {
               setGlobalToast(`${friend.nickname} さんを追加しました`);
             }}
             onOpenFriendDm={(friend) => void handleOpenFriendDm(friend)}
+            onOpenDirectDm={(uid, hint) => void handleOpenDirectDmByUserId(uid, hint)}
             onToggleFavoriteFriend={handleToggleFavoriteFriend}
             onSaveFriendAlias={handleSaveFriendAlias}
             onOpenKeepMemo={() => void handleOpenKeepMemo()}
@@ -1248,6 +1346,7 @@ function ChatAppContent() {
             scheduledMessages={scheduledMessages}
             rooms={rooms}
             friends={friends}
+            allUsers={allRegisteredUsers}
             friendAliases={friendAliases}
             mutedRoomIds={mutedRoomIds}
             bookmarkedMessages={bookmarkedMessages}
@@ -1367,6 +1466,7 @@ function ChatAppContent() {
           profile={userProfile}
           ownerPrefs={ownerPrefs}
           friends={friends}
+          allUsers={allRegisteredUsers}
           rooms={rooms}
           activeRoom={activeRoom}
           activeRoomSummary={activeRoomSummary}
@@ -1503,6 +1603,28 @@ function ChatAppContent() {
           setBookmarkedMessages(updated);
           setGlobalToast('ブックマークを解除しました');
         }}
+      />
+
+      <QuickSwitcherModal
+        isOpen={showQuickSwitcher}
+        profile={userProfile}
+        rooms={rooms}
+        friends={friends}
+        allUsers={allRegisteredUsers}
+        friendAliases={friendAliases}
+        canViewUserIds={canViewUserIds}
+        onClose={() => setShowQuickSwitcher(false)}
+        onSelectRoom={(room) => {
+          setActiveTab('talks');
+          setActiveRoom({
+            roomId: room.roomId,
+            name: room.name,
+            type: room.type,
+          });
+        }}
+        onSelectUser={(uid, hint) => void handleOpenDirectDmByUserId(uid, hint)}
+        onOpenKeepMemo={() => void handleOpenKeepMemo()}
+        onOpenAiFriend={() => void handleOpenAiFriend()}
       />
 
       <OfflineIndicator />

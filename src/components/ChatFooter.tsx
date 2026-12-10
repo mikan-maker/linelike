@@ -31,10 +31,14 @@ import {
   recordRecentSticker,
   saveCustomQuickPhrase,
   saveRoomDraft,
+  SLASH_COMMAND_HINTS,
+  type DiscoveredUserEntry,
   type ReplyRef,
   type RewriteToneId,
   type ScheduledMessage,
 } from '../utils/chatLogic';
+import { Avatar } from './Avatar';
+import { OwnerName } from './OwnerBadge';
 import type { RoomToolsTab } from './RoomToolsDrawer';
 
 interface ChatFooterProps {
@@ -45,6 +49,7 @@ interface ChatFooterProps {
   isUploadingVoice: boolean;
   disappearingTtlSec: number;
   scheduledMessages: ScheduledMessage[];
+  mentionCandidates?: ReadonlyArray<DiscoveredUserEntry>;
   enterToSend?: boolean;
   stickerSuggestEnabled?: boolean;
   disabledReason?: string | null;
@@ -81,6 +86,7 @@ export function ChatFooter({
   isUploadingVoice,
   disappearingTtlSec,
   scheduledMessages,
+  mentionCandidates = [],
   enterToSend = true,
   stickerSuggestEnabled = true,
   disabledReason = null,
@@ -377,6 +383,35 @@ export function ChatFooter({
     await onSendSticker(stickerId);
   };
 
+  const slashHints = useMemo(() => {
+    if (isRecordingVoice || isComposerLocked || !text.startsWith('/') || text.includes('\n')) {
+      return [];
+    }
+    const q = text.trim().toLowerCase();
+    if (q.includes(' ')) return [];
+    return SLASH_COMMAND_HINTS.filter((h) => h.command.startsWith(q));
+  }, [isComposerLocked, isRecordingVoice, text]);
+
+  const mentionMatches = useMemo(() => {
+    if (isRecordingVoice || isComposerLocked || mentionCandidates.length === 0) return [];
+    const match = text.match(/(?:^|\s)@([^\s@]{0,20})$/);
+    if (!match) return [];
+    const q = (match[1] ?? '').toLowerCase();
+    return mentionCandidates
+      .filter((u) => !q || u.nickname.toLowerCase().includes(q))
+      .slice(0, 8);
+  }, [isComposerLocked, isRecordingVoice, mentionCandidates, text]);
+
+  const handleInsertMention = (nickname: string) => {
+    const clean = nickname.replace(/\s+/g, '');
+    setText((prev) => {
+      const updated = prev.replace(/(^|\s)@([^\s@]{0,20})$/, `$1@${clean} `);
+      notifyTyping(updated);
+      return updated.slice(0, MAX_MESSAGE_TEXT_LENGTH);
+    });
+    textareaRef.current?.focus();
+  };
+
   return (
     <footer className="relative shrink-0 bg-white border-t border-slate-200 z-20">
       {(disabledReason || slowModeRemainingSec > 0) && (
@@ -391,6 +426,74 @@ export function ChatFooter({
           <span>
             {disabledReason || `低速モード中：次の送信まであと ${slowModeRemainingSec}秒`}
           </span>
+        </div>
+      )}
+      {/* Slash Command Hints */}
+      {slashHints.length > 0 && (
+        <div
+          role="region"
+          aria-label="スラッシュコマンド候補"
+          data-testid="slash-command-hints"
+          className="px-3 py-2 bg-slate-900 text-white border-b border-slate-800 space-y-1 max-h-40 overflow-y-auto chat-scroll"
+        >
+          <p className="text-[10px] font-bold text-slate-400">
+            コマンド（タップで入力・そのまま送信）
+          </p>
+          <div className="flex flex-wrap gap-1.5">
+            {slashHints.map((hint) => (
+              <button
+                key={hint.command}
+                type="button"
+                onClick={() => {
+                  setText(hint.fillText);
+                  textareaRef.current?.focus();
+                }}
+                className="px-2.5 py-1 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-left cursor-pointer"
+              >
+                <span className="text-xs font-mono font-bold text-[#8DE055] mr-1.5">
+                  {hint.usage}
+                </span>
+                <span className="text-[10px] text-slate-300">{hint.description}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+      {/* @Mention Autocomplete Strip */}
+      {mentionMatches.length > 0 && (
+        <div
+          role="region"
+          aria-label="メンション候補"
+          data-testid="mention-autocomplete-bar"
+          className="px-3 py-1.5 bg-emerald-50/90 border-b border-emerald-200/70 flex items-center gap-1.5 overflow-x-auto chat-scroll"
+        >
+          <span className="text-[10px] font-bold text-[#059642] shrink-0">@メンション</span>
+          {mentionMatches.map((user) => (
+            <button
+              key={user.userId}
+              type="button"
+              onClick={() => handleInsertMention(user.nickname)}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white hover:bg-[#06C755]/10 border border-emerald-200 text-xs font-semibold text-slate-800 shrink-0 cursor-pointer shadow-2xs"
+            >
+              <Avatar
+                name={user.nickname}
+                userId={user.userId}
+                avatarUrl={user.avatarUrl}
+                size="sm"
+                isOwner={user.isOwner}
+                isVip={user.isVip}
+                ownerStyle={user.ownerStyle}
+              />
+              <OwnerName
+                name={`@${user.nickname}`}
+                isOwner={user.isOwner}
+                isVip={user.isVip}
+                ownerStyle={user.ownerStyle}
+                compactBadge
+                className="text-xs font-bold text-slate-800"
+              />
+            </button>
+          ))}
         </div>
       )}
       {/* LINE-style Real-time Sticker Autosuggest Strip */}
@@ -949,7 +1052,7 @@ export function ChatFooter({
             <Smile className="w-5 h-5" aria-hidden="true" />
           </button>
 
-          <div className="flex-1 min-w-0">
+          <div className="flex-1 min-w-0 relative">
             <textarea
               ref={textareaRef}
               rows={1}
@@ -974,12 +1077,21 @@ export function ChatFooter({
                   : slowModeRemainingSec > 0
                     ? `低速モード中（あと ${slowModeRemainingSec}秒）`
                     : enterToSend
-                      ? 'メッセージを入力'
+                      ? 'メッセージを入力（/ でコマンド・@ でメンション）'
                       : 'メッセージを入力（Ctrl+Enterで送信）'
               }
               aria-label="メッセージを入力"
-              className="w-full min-h-[40px] max-h-[120px] resize-none rounded-[20px] bg-[#F1F3F6] px-3.5 py-2 text-[16px] md:text-[15px] leading-[1.4] text-slate-900 placeholder:text-[14px] placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#06C755]/30 focus:bg-white border border-transparent focus:border-[#06C755]/50 transition-colors block disabled:opacity-60"
+              className="w-full min-h-[40px] max-h-[120px] resize-none rounded-[20px] bg-[#F1F3F6] px-3.5 py-2 text-[16px] md:text-[15px] leading-[1.4] text-slate-900 placeholder:text-[13px] placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#06C755]/30 focus:bg-white border border-transparent focus:border-[#06C755]/50 transition-colors block disabled:opacity-60"
             />
+            {text.length >= 1500 && (
+              <span
+                className={`block text-right text-[10px] tabular-nums pr-2 pt-0.5 ${
+                  text.length >= MAX_MESSAGE_TEXT_LENGTH - 80 ? 'text-rose-600 font-bold' : 'text-slate-400'
+                }`}
+              >
+                {text.length} / {MAX_MESSAGE_TEXT_LENGTH}
+              </span>
+            )}
           </div>
 
           {canSend ? (

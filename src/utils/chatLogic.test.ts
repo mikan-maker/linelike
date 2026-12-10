@@ -15,6 +15,7 @@ import {
   collectDiscoveredUsers,
   computeBanUntilMs,
   computePollResults,
+  computeRoomStats,
   computeTotalUnreadCount,
   countUnreadMessagesInRoom,
   CURRENT_OWNER_EPOCH,
@@ -24,8 +25,11 @@ import {
   deriveRoomDocId,
   evaluateImageSendRate,
   evaluateSlowModeRemainingSec,
+  executeSlashCommand,
+  EXTENDED_REACTION_EMOJIS,
   extractPuterResponseText,
   extractUrls,
+  filterDirectoryUsers,
   filterRooms,
   filterRoomsByFolder,
   findFirstUnreadMessageId,
@@ -35,6 +39,7 @@ import {
   formatChecklistLine,
   formatDateSeparator,
   formatMessageTime,
+  formatRelativeActiveTime,
   formatRemainingCountdown,
   formatRoomListTime,
   formatTranscriptText,
@@ -61,6 +66,7 @@ import {
   OWNER_STYLES,
   parseChecklistLine,
   parseCustomStickerKeywords,
+  parseFormattedMessageSegments,
   parseLinkCardInfo,
   parseSmartReplySuggestions,
   parseVoteIndices,
@@ -68,9 +74,12 @@ import {
   sha256Hex,
   shouldNotifyIncomingMessage,
   shouldTriggerInAppNotification,
+  SLASH_COMMAND_HINTS,
   sortRoomsWithPinned,
+  spinRouletteChoice,
   splitTextByHighlight,
   splitTextWithUrls,
+  STATUS_MESSAGE_PRESETS,
   toggleBookmarkMessage,
   toggleChecklistLineAtIndex,
   togglePollVote,
@@ -78,6 +87,8 @@ import {
   validateOutgoingText,
   verifyOwnerPassword,
   verifyVipPassword,
+  VIP_BADGE_LABEL,
+  VIP_STYLE_CONFIG,
 } from './chatLogic';
 import {
   ATTACHED_IMAGE_STICKERS,
@@ -308,8 +319,9 @@ test('transcript export and wallpaper themes work accurately', () => {
   assert.equal(txt.includes('[10:15] 太郎: おはよう'), true);
   assert.equal(txt.includes('[10:16] 花子: [スタンプ: ut_4228]'), true);
 
-  assert.equal(CHAT_WALLPAPERS.length, 6);
+  assert.equal(CHAT_WALLPAPERS.length, 10);
   assert.equal(getWallpaperTheme('sakura_pink').id, 'sakura_pink');
+  assert.equal(getWallpaperTheme('aurora_violet').id, 'aurora_violet');
   assert.equal(getWallpaperTheme('unknown').id, 'line_blue');
 });
 
@@ -1026,6 +1038,185 @@ test('VIP password AdminLike, Owner epoch wipe, Timed BAN, Slow Mode, Custom Sti
   );
   assert.equal(cooldownEval.status, 'cooldown');
   assert.ok(cooldownEval.cooldownRemainingSec >= 5);
+});
+
+test('global linelike directory, VIP immutability/filters, rich text, slash commands, roulette, and room stats work cleanly', () => {
+  // VIP badge label is strictly immutable
+  assert.equal(VIP_BADGE_LABEL, 'VIP');
+  assert.equal(VIP_STYLE_CONFIG.label, 'VIP');
+  assert.equal(STATUS_MESSAGE_PRESETS.length >= 6, true);
+  assert.equal(EXTENDED_REACTION_EMOJIS.length, 24);
+  assert.equal(SLASH_COMMAND_HINTS.length, 5);
+
+  const now = 1_750_000_000_000;
+  const discovered = collectDiscoveredUsers({
+    selfProfile: {
+      userId: 'u_me',
+      nickname: '自分',
+      statusMessage: '',
+      avatarUrl: '',
+      isOwner: false,
+      isVip: false,
+    },
+    friends: [
+      {
+        friendId: 'u_friend_1',
+        ownerId: 'u_me',
+        nickname: '友達A',
+        statusMessage: 'こんにちは',
+        avatarUrl: '',
+        roomId: 'dm_1',
+        addedAtMs: 500_000,
+      },
+    ],
+    rooms: [],
+    recentAccounts: [],
+    allUsers: [
+      {
+        userId: 'u_stranger_vip',
+        nickname: 'VIPユーザー',
+        statusMessage: '雑談OK',
+        avatarUrl: '',
+        isVip: true,
+        isOwner: false,
+        updatedAtMs: now - 3 * 60_000,
+      },
+      {
+        userId: 'u_stranger_owner',
+        nickname: 'オーナー',
+        statusMessage: '管理者',
+        avatarUrl: '',
+        isOwner: true,
+        ownerEpoch: CURRENT_OWNER_EPOCH,
+        isVip: true,
+        updatedAtMs: now - 30_000,
+      },
+      {
+        userId: 'u_stranger_plain',
+        nickname: '一般さん',
+        statusMessage: '初めまして',
+        avatarUrl: '',
+        isOwner: false,
+        isVip: false,
+        updatedAtMs: now - 2 * 3600_000,
+      },
+    ],
+    roomPresence: [
+      {
+        userId: 'u_stranger_owner',
+        roomId: 'r_main',
+        nickname: 'オーナー',
+        avatarUrl: '',
+        isOwner: true,
+        ownerEpoch: CURRENT_OWNER_EPOCH,
+        lastActiveAtMs: now - 10_000,
+      },
+    ],
+    nowMs: now,
+  });
+
+  // Global /users collection exposes non-friend users in linelike
+  assert.equal(discovered.some((u) => u.userId === 'u_stranger_vip' && u.isVip && u.source === 'directory'), true);
+  assert.equal(discovered.some((u) => u.userId === 'u_stranger_plain'), true);
+
+  const friendIds = new Set(['u_friend_1']);
+  const directoryPool = discovered.filter((u) => u.userId !== 'u_me');
+  assert.equal(
+    filterDirectoryUsers({
+      users: directoryPool,
+      query: '',
+      roleFilter: 'vip',
+      friendIds,
+      canViewUserIds: false,
+    }).map((u) => u.userId).join(','),
+    'u_stranger_vip'
+  );
+  assert.equal(
+    filterDirectoryUsers({
+      users: directoryPool,
+      query: '',
+      roleFilter: 'owner',
+      friendIds,
+      canViewUserIds: false,
+    }).map((u) => u.userId).join(','),
+    'u_stranger_owner'
+  );
+  assert.equal(
+    filterDirectoryUsers({
+      users: directoryPool,
+      query: '',
+      roleFilter: 'not_friend',
+      friendIds,
+      canViewUserIds: false,
+    }).some((u) => u.userId === 'u_friend_1'),
+    false
+  );
+  // Raw ID search only works when viewer has VIP/Owner permission
+  assert.equal(
+    filterDirectoryUsers({
+      users: directoryPool,
+      query: 'u_stranger_plain',
+      roleFilter: 'all',
+      friendIds,
+      canViewUserIds: false,
+    }).length,
+    0
+  );
+  assert.equal(
+    filterDirectoryUsers({
+      users: directoryPool,
+      query: 'u_stranger_plain',
+      roleFilter: 'all',
+      friendIds,
+      canViewUserIds: true,
+    }).length,
+    1
+  );
+
+  // Relative active time formatter
+  assert.equal(formatRelativeActiveTime(now - 20_000, now), 'オンライン');
+  assert.equal(formatRelativeActiveTime(now - 5 * 60_000, now), '5分前');
+  assert.equal(formatRelativeActiveTime(now - 3 * 3600_000, now), '3時間前');
+  assert.equal(formatRelativeActiveTime(0, now), '登録済み');
+
+  // Rich text parsing
+  const segs = parseFormattedMessageSegments(
+    '確認お願い **重要** `npm test` ~~古い~~ @太郎 https://example.com\n```ts\nconst x = 1;\n```'
+  );
+  assert.equal(segs.some((s) => s.kind === 'bold' && s.value === '重要'), true);
+  assert.equal(segs.some((s) => s.kind === 'inlinecode' && s.value === 'npm test'), true);
+  assert.equal(segs.some((s) => s.kind === 'strike' && s.value === '古い'), true);
+  assert.equal(segs.some((s) => s.kind === 'mention' && s.value === '@太郎'), true);
+  assert.equal(segs.some((s) => s.kind === 'url' && s.value === 'https://example.com'), true);
+  assert.equal(segs.some((s) => s.kind === 'codeblock' && s.lang === 'ts' && s.code === 'const x = 1;'), true);
+
+  // Slash commands & Roulette
+  assert.equal(executeSlashCommand('/dice 20', () => 0.5).outputText, '🎲 サイコロ(1〜20): **11**');
+  assert.equal(executeSlashCommand('/dice 9999').error !== undefined, true);
+  assert.equal(executeSlashCommand('/coin', () => 0.1).outputText, '🪙 コイントス: **表**');
+  assert.equal(executeSlashCommand('/coin', () => 0.9).outputText, '🪙 コイントス: **裏**');
+  assert.equal(executeSlashCommand('/omikuji', () => 0).handled, true);
+  assert.equal(executeSlashCommand('/shrug').outputText, '¯\\_(ツ)_/¯');
+  assert.equal(executeSlashCommand('/roulette 寿司,焼肉', () => 0.9).outputText, '🎯 ルーレット抽選（2候補）→ **焼肉** が選ばれました！');
+  assert.equal(executeSlashCommand('こんにちは').handled, false);
+  assert.deepEqual(spinRouletteChoice(['A', 'B', 'C'], () => 0.4), { winner: 'B', index: 1, total: 3 });
+  assert.equal(spinRouletteChoice(['単独']), null);
+
+  // Room stats
+  const stats = computeRoomStats([
+    { senderId: 'u1', senderName: '太郎', type: 'text', reactions: { u2: '👍', u3: '❤️' } },
+    { senderId: 'u1', senderName: '太郎', type: 'image', reactions: {} },
+    { senderId: 'u2', senderName: '花子', type: 'sticker', reactions: { u1: '🎉' } },
+    { senderId: 'u2', senderName: '花子', type: 'voice', reactions: {} },
+  ]);
+  assert.equal(stats.totalMessages, 4);
+  assert.equal(stats.textCount, 1);
+  assert.equal(stats.imageCount, 1);
+  assert.equal(stats.stickerCount, 1);
+  assert.equal(stats.voiceCount, 1);
+  assert.equal(stats.reactionCount, 3);
+  assert.equal(stats.activeSendersCount, 2);
+  assert.equal(stats.topSpeakers[0].count, 2);
 });
 
 
