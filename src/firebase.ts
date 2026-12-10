@@ -11,6 +11,7 @@ import appletFirebaseConfig from '../firebase-applet-config.json';
 // 初期状態（false）では自動プロビジョニングされた firebase-applet-config.json を使用します。
 // ============================================================================
 const USE_CUSTOM_CONFIG = false;
+export const isCustomFirebaseConfig = USE_CUSTOM_CONFIG;
 
 const CUSTOM_FIREBASE_CONFIG: FirebaseOptions & { firestoreDatabaseId?: string } = {
   apiKey: 'YOUR_API_KEY',

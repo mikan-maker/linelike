@@ -9,37 +9,47 @@ import { NicknameModal } from './components/NicknameModal';
 import { NotificationBanner, type ActiveInAppBanner } from './components/NotificationBanner';
 import { NotificationsInboxModal } from './components/NotificationsInboxModal';
 import { OfflineIndicator } from './components/OfflineIndicator';
-import { OwnerConsoleModal } from './components/OwnerConsoleModal';
+import { OwnerConsoleModal, type OwnerConsoleTab } from './components/OwnerConsoleModal';
 import { PassphraseRoomModal } from './components/PassphraseRoomModal';
 import { QrCodeModal } from './components/QrCodeModal';
 import { SettingsTab } from './components/SettingsTab';
 import { TalkRoomScreen } from './components/TalkRoomScreen';
 import { TalksTab } from './components/TalksTab';
+import { setCustomStickerResolver, setCustomStickersRegistry } from './data/stickers';
 import {
   addFriendById,
+  banUserAccount,
   createGroupRoom,
   createScheduledMessage,
   deleteScheduledMessage,
   ensureRoomExists,
+  fetchCustomStickerById,
   fetchUserProfileById,
   forwardMessageToRoom,
   saveUserPushSubscription,
   sendOwnerAnnouncement,
   sendTextMessage,
+  subscribeToAllBans,
+  subscribeToCustomStickers,
   subscribeToFriends,
   subscribeToMyRooms,
   subscribeToRoomMessages,
   subscribeToScheduledMessages,
+  subscribeToUserBan,
   syncUserProfileToCloud,
   toggleRoomPinned,
+  unbanUserAccount,
+  updateRoomModerationSettings,
 } from './services/chatService';
 import {
   AI_FRIEND_PROFILE,
   AI_FRIEND_USER_ID,
   appendNotificationHistoryItem,
   buildInviteShareUrl,
+  computeBanUntilMs,
   computeTotalUnreadCount,
   countUnreadMessagesInRoom,
+  CURRENT_OWNER_EPOCH,
   DEFAULT_OWNER_PREFERENCES,
   DEFAULT_OWNER_TITLE,
   deriveDmRoomId,
@@ -49,6 +59,7 @@ import {
   getMessagePreviewText,
   getRoomNameFromSearch,
   hasRoomParamInSearch,
+  isEffectiveOwner,
   isKeepMemoRoom,
   isRoomUnread,
   loadBookmarkedMessages,
@@ -61,6 +72,7 @@ import {
   loadRoomReadMap,
   loadStealthMode,
   loadStoredUserProfile,
+  loadVipPreferences,
   markAllNotificationsRead,
   saveChatPreferences,
   saveFriendAlias,
@@ -70,12 +82,14 @@ import {
   saveRoomReadTimestamp,
   saveStealthMode,
   saveUserProfile,
+  saveVipPreferences,
   shouldNotifyIncomingMessage,
   shouldTriggerInAppNotification,
   toggleBookmarkMessage,
   toggleFavoriteFriend,
   toggleMutedRoom,
   verifyOwnerPassword,
+  verifyVipPassword,
   type AppNotificationItem,
   type BookmarkedMessageItem,
   type ChatMessage,
@@ -83,8 +97,11 @@ import {
   type ChatUserProfile,
   type FriendEntry,
   type OwnerPreferences,
+  type RoomPresenceEntry,
   type RoomSummary,
   type ScheduledMessage,
+  type UserBanRecord,
+  type VipPreferences,
 } from './utils/chatLogic';
 import {
   getNotificationPermissionState,
@@ -154,18 +171,32 @@ function ChatAppContent() {
   const [ownerPrefs, setOwnerPrefs] = useState<OwnerPreferences>(() => {
     const storedPrefs = loadOwnerPreferences();
     const storedProfile = loadStoredUserProfile();
-    if (storedProfile?.isOwner && !storedPrefs.isOwner) {
+    if (
+      storedProfile &&
+      isEffectiveOwner(storedProfile.isOwner, storedProfile.ownerEpoch) &&
+      !storedPrefs.isOwner
+    ) {
       return saveOwnerPreferences({
         ...storedPrefs,
         isOwner: true,
+        ownerEpoch: CURRENT_OWNER_EPOCH,
         ownerStyle: storedProfile.ownerStyle ?? storedPrefs.ownerStyle,
         ownerTitle: storedProfile.ownerTitle ?? storedPrefs.ownerTitle,
       });
     }
     return storedPrefs;
   });
+  const [vipPrefs, setVipPrefs] = useState<VipPreferences>(() => loadVipPreferences());
   const [activeRoomMessages, setActiveRoomMessages] = useState<ChatMessage[]>([]);
-  const [isOwnerConsoleOpen, setIsOwnerConsoleOpen] = useState(false);
+  const [activeRoomPresence, setActiveRoomPresence] = useState<RoomPresenceEntry[]>([]);
+  const [activeRoomSummary, setActiveRoomSummary] = useState<RoomSummary | null>(null);
+  const [myBanRecord, setMyBanRecord] = useState<UserBanRecord | null>(null);
+  const [allBans, setAllBans] = useState<UserBanRecord[]>([]);
+  const [ownerConsoleState, setOwnerConsoleState] = useState<{
+    open: boolean;
+    initialTab: OwnerConsoleTab;
+    prefillBanTarget: { userId: string; nickname?: string } | null;
+  }>({ open: false, initialTab: 'users', prefillBanTarget: null });
 
   const [isQrModalOpen, setIsQrModalOpen] = useState(false);
   const [isCreateGroupOpen, setIsCreateGroupOpen] = useState(false);
@@ -291,14 +322,41 @@ function ChatAppContent() {
       if (active) setScheduledMessages(list);
     });
 
+    const unsubMyBan = subscribeToUserBan(userProfile.userId, (ban) => {
+      if (active) setMyBanRecord(ban);
+    });
+
     return () => {
       active = false;
       document.removeEventListener('visibilitychange', handleVisibilityResync);
       unsubFriends();
       unsubRooms();
       unsubScheduled();
+      unsubMyBan();
     };
   }, [userProfile]);
+
+  // Subscribe globally to server-stored custom stickers ("みんなのスタンプ")
+  useEffect(() => {
+    setCustomStickerResolver(fetchCustomStickerById);
+    const unsubCustomStickers = subscribeToCustomStickers((list) => {
+      setCustomStickersRegistry(list);
+    });
+    return () => {
+      unsubCustomStickers();
+    };
+  }, []);
+
+  // Subscribe to all global BANs when authenticated as Owner
+  useEffect(() => {
+    if (!ownerPrefs.isOwner) {
+      setAllBans([]);
+      return;
+    }
+    return subscribeToAllBans((list) => {
+      setAllBans(list);
+    });
+  }, [ownerPrefs.isOwner]);
 
   useEffect(() => {
     roomsSnapshotReadyRef.current = false;
@@ -597,11 +655,13 @@ function ChatAppContent() {
       showInlineUserIds: ownerPrefs.showInlineUserIds,
     });
     setOwnerPrefs(resetOwner);
-    setIsOwnerConsoleOpen(false);
+    setOwnerConsoleState({ open: false, initialTab: 'users', prefillBanTarget: null });
     const profile = saveUserProfile(nickname);
     await syncUserProfileToCloud(profile);
     setActiveRoom(null);
     setActiveRoomMessages([]);
+    setActiveRoomPresence([]);
+    setActiveRoomSummary(null);
     setActiveTab('talks');
     setUserProfile(profile);
     setGlobalToast(`新しいアカウント「${profile.nickname}」を作成しました`);
@@ -613,26 +673,31 @@ function ChatAppContent() {
     if (!cloudProfile) {
       throw new Error('指定されたアカウントIDが見つかりません');
     }
+    const effectiveCloudOwner = isEffectiveOwner(cloudProfile.isOwner, cloudProfile.ownerEpoch);
     const nextOwnerPrefs = saveOwnerPreferences({
       ...ownerPrefs,
-      isOwner: Boolean(cloudProfile.isOwner),
+      isOwner: effectiveCloudOwner,
+      ownerEpoch: CURRENT_OWNER_EPOCH,
       ownerStyle: cloudProfile.ownerStyle ?? ownerPrefs.ownerStyle,
       ownerTitle: cloudProfile.ownerTitle || ownerPrefs.ownerTitle || DEFAULT_OWNER_TITLE,
     });
     setOwnerPrefs(nextOwnerPrefs);
     if (!nextOwnerPrefs.isOwner) {
-      setIsOwnerConsoleOpen(false);
+      setOwnerConsoleState({ open: false, initialTab: 'users', prefillBanTarget: null });
     }
     const saved = saveUserProfile(cloudProfile.nickname, {
       userId: cloudProfile.userId,
       statusMessage: cloudProfile.statusMessage,
       avatarUrl: cloudProfile.avatarUrl,
       isOwner: nextOwnerPrefs.isOwner,
+      ownerEpoch: nextOwnerPrefs.isOwner ? CURRENT_OWNER_EPOCH : undefined,
       ownerStyle: nextOwnerPrefs.ownerStyle,
       ownerTitle: nextOwnerPrefs.ownerTitle,
     });
     setActiveRoom(null);
     setActiveRoomMessages([]);
+    setActiveRoomPresence([]);
+    setActiveRoomSummary(null);
     setUserProfile(saved);
     setGlobalToast(`「${saved.nickname}」にログインしました`);
   };
@@ -643,6 +708,7 @@ function ChatAppContent() {
       statusMessage: next.statusMessage,
       avatarUrl: next.avatarUrl,
       isOwner: ownerPrefs.isOwner,
+      ownerEpoch: ownerPrefs.isOwner ? CURRENT_OWNER_EPOCH : undefined,
       ownerStyle: ownerPrefs.ownerStyle,
       ownerTitle: ownerPrefs.ownerTitle,
     });
@@ -658,6 +724,7 @@ function ChatAppContent() {
     const nextOwnerPrefs = saveOwnerPreferences({
       ...ownerPrefs,
       isOwner: true,
+      ownerEpoch: CURRENT_OWNER_EPOCH,
       unlockedAtMs: Date.now(),
     });
     setOwnerPrefs(nextOwnerPrefs);
@@ -666,6 +733,7 @@ function ChatAppContent() {
       statusMessage: userProfile.statusMessage,
       avatarUrl: userProfile.avatarUrl,
       isOwner: true,
+      ownerEpoch: CURRENT_OWNER_EPOCH,
       ownerStyle: nextOwnerPrefs.ownerStyle,
       ownerTitle: nextOwnerPrefs.ownerTitle,
     });
@@ -680,14 +748,16 @@ function ChatAppContent() {
     const nextOwnerPrefs = saveOwnerPreferences({
       ...ownerPrefs,
       isOwner: false,
+      ownerEpoch: CURRENT_OWNER_EPOCH,
     });
     setOwnerPrefs(nextOwnerPrefs);
-    setIsOwnerConsoleOpen(false);
+    setOwnerConsoleState({ open: false, initialTab: 'users', prefillBanTarget: null });
     const updatedProfile = saveUserProfile(userProfile.nickname, {
       userId: userProfile.userId,
       statusMessage: userProfile.statusMessage,
       avatarUrl: userProfile.avatarUrl,
       isOwner: false,
+      ownerEpoch: undefined,
       ownerStyle: nextOwnerPrefs.ownerStyle,
       ownerTitle: nextOwnerPrefs.ownerTitle,
     });
@@ -705,11 +775,39 @@ function ChatAppContent() {
       statusMessage: userProfile.statusMessage,
       avatarUrl: userProfile.avatarUrl,
       isOwner: savedPrefs.isOwner,
+      ownerEpoch: savedPrefs.isOwner ? CURRENT_OWNER_EPOCH : undefined,
       ownerStyle: savedPrefs.ownerStyle,
       ownerTitle: savedPrefs.ownerTitle,
     });
     await syncUserProfileToCloud(updatedProfile);
     setUserProfile(updatedProfile);
+  };
+
+  const handleUnlockVip = async (password: string): Promise<boolean> => {
+    if (!verifyVipPassword(password)) {
+      return false;
+    }
+    const nextVip = saveVipPreferences({
+      ...vipPrefs,
+      isVip: true,
+      unlockedAtMs: Date.now(),
+    });
+    setVipPrefs(nextVip);
+    setGlobalToast('VIPモード（相手のコード閲覧専用）を有効化しました');
+    return true;
+  };
+
+  const handleRevokeVip = () => {
+    const nextVip = saveVipPreferences({
+      ...vipPrefs,
+      isVip: false,
+    });
+    setVipPrefs(nextVip);
+    setGlobalToast('VIPモードを解除しました');
+  };
+
+  const handleUpdateVipPrefs = (next: VipPreferences) => {
+    setVipPrefs(saveVipPreferences(next));
   };
 
   const handleOpenDirectDmByUserId = async (targetId: string, nicknameHint?: string) => {
@@ -986,6 +1084,24 @@ function ChatAppContent() {
     userProfile.userId
   );
 
+  const viewerIsOwner = ownerPrefs.isOwner && ownerPrefs.ownerEpoch === CURRENT_OWNER_EPOCH;
+  const canViewUserIds = viewerIsOwner || vipPrefs.isVip;
+  const showInlineUserIds =
+    (viewerIsOwner && ownerPrefs.showInlineUserIds) ||
+    (vipPrefs.isVip && vipPrefs.showInlineUserIds);
+
+  const openOwnerConsole = (
+    initialTab: OwnerConsoleTab = 'users',
+    prefillBanTarget: { userId: string; nickname?: string } | null = null
+  ) => {
+    if (!viewerIsOwner) return;
+    setOwnerConsoleState({
+      open: true,
+      initialTab,
+      prefillBanTarget,
+    });
+  };
+
   // Mobile/iPad Safari keyboard-safe height on narrow screens
   const mobileHeightStyle =
     viewportHeight && window.innerWidth < 768
@@ -1029,9 +1145,10 @@ function ChatAppContent() {
             unreadCountsByRoom={unreadCountsByRoom}
             mutedRoomIds={mutedRoomIds}
             activeRoomId={activeRoom?.roomId ?? null}
-            viewerIsOwner={ownerPrefs.isOwner}
-            showInlineUserIds={ownerPrefs.showInlineUserIds}
-            onOpenOwnerConsole={() => setIsOwnerConsoleOpen(true)}
+            viewerIsOwner={viewerIsOwner}
+            canViewUserIds={canViewUserIds}
+            showInlineUserIds={showInlineUserIds}
+            onOpenOwnerConsole={() => openOwnerConsole('users')}
             onOpenRoom={(room) =>
               setActiveRoom({
                 roomId: room.roomId,
@@ -1063,9 +1180,10 @@ function ChatAppContent() {
             friends={friends}
             favoriteFriendIds={favoriteFriendIds}
             friendAliases={friendAliases}
-            viewerIsOwner={ownerPrefs.isOwner}
-            showInlineUserIds={ownerPrefs.showInlineUserIds}
-            onOpenOwnerConsole={() => setIsOwnerConsoleOpen(true)}
+            viewerIsOwner={viewerIsOwner}
+            canViewUserIds={canViewUserIds}
+            showInlineUserIds={showInlineUserIds}
+            onOpenOwnerConsole={() => openOwnerConsole('users')}
             onAddFriend={async (targetId) => {
               const friend = await addFriendById(userProfile, targetId);
               setGlobalToast(`${friend.nickname} さんを追加しました`);
@@ -1085,6 +1203,7 @@ function ChatAppContent() {
             stealthMode={stealthMode}
             preferences={chatPreferences}
             ownerPrefs={ownerPrefs}
+            vipPrefs={vipPrefs}
             unreadTalkCount={unreadTalkCount}
             onUpdateProfile={handleUpdateProfile}
             onRestoreAccount={handleRestoreAccount}
@@ -1094,7 +1213,10 @@ function ChatAppContent() {
             onUnlockOwner={handleUnlockOwner}
             onRevokeOwner={handleRevokeOwner}
             onUpdateOwnerPrefs={handleUpdateOwnerPrefs}
-            onOpenOwnerConsole={() => setIsOwnerConsoleOpen(true)}
+            onOpenOwnerConsole={() => openOwnerConsole('users')}
+            onUnlockVip={handleUnlockVip}
+            onRevokeVip={handleRevokeVip}
+            onUpdateVipPrefs={handleUpdateVipPrefs}
             onTriggerTestInAppBanner={handleTriggerTestInAppBanner}
           />
         )}
@@ -1129,10 +1251,16 @@ function ChatAppContent() {
             friendAliases={friendAliases}
             mutedRoomIds={mutedRoomIds}
             bookmarkedMessages={bookmarkedMessages}
-            viewerIsOwner={ownerPrefs.isOwner}
-            showInlineUserIds={ownerPrefs.showInlineUserIds}
-            onOpenOwnerConsole={() => setIsOwnerConsoleOpen(true)}
+            viewerIsOwner={viewerIsOwner}
+            canViewUserIds={canViewUserIds}
+            showInlineUserIds={showInlineUserIds}
+            myBanRecord={myBanRecord}
+            onOpenOwnerConsole={() => openOwnerConsole('users')}
+            onOpenRoomParticipants={() => openOwnerConsole('participants')}
+            onBanUser={(uid, hint) => openOwnerConsole('bans', { userId: uid, nickname: hint })}
             onMessagesChange={setActiveRoomMessages}
+            onPresenceChange={setActiveRoomPresence}
+            onRoomMetaChange={setActiveRoomSummary}
             onToggleBookmark={handleToggleBookmarkMessage}
             onRoomRenamed={handleRoomRenamed}
             onDirectDmUser={(uid, hint) => void handleOpenDirectDmByUserId(uid, hint)}
@@ -1231,16 +1359,27 @@ function ChatAppContent() {
         onClose={() => setIsPassphraseModalOpen(false)}
       />
 
-      {ownerPrefs.isOwner && (
+      {viewerIsOwner && (
         <OwnerConsoleModal
-          isOpen={isOwnerConsoleOpen}
+          isOpen={ownerConsoleState.open}
+          initialTab={ownerConsoleState.initialTab}
+          prefillBanTarget={ownerConsoleState.prefillBanTarget}
           profile={userProfile}
           ownerPrefs={ownerPrefs}
           friends={friends}
           rooms={rooms}
           activeRoom={activeRoom}
+          activeRoomSummary={activeRoomSummary}
           activeRoomMessages={activeRoomMessages}
-          onClose={() => setIsOwnerConsoleOpen(false)}
+          activeRoomPresence={activeRoomPresence}
+          allBans={allBans}
+          onClose={() =>
+            setOwnerConsoleState((prev) => ({
+              ...prev,
+              open: false,
+              prefillBanTarget: null,
+            }))
+          }
           onUpdateOwnerPrefs={handleUpdateOwnerPrefs}
           onOpenDirectDm={handleOpenDirectDmByUserId}
           onAddFriend={async (targetId) => {
@@ -1264,6 +1403,30 @@ function ChatAppContent() {
               text,
               pinAnnouncement,
             });
+          }}
+          onBanUser={async ({ targetUserId, durationMs, durationLabel, reason }) => {
+            await banUserAccount({
+              targetUserId,
+              bannedUntilMs: computeBanUntilMs(durationMs),
+              durationLabel,
+              reason,
+              actorProfile: userProfile,
+            });
+            setGlobalToast(`${targetUserId} をBANしました（${durationLabel}）`);
+          }}
+          onUnbanUser={async (targetUserId) => {
+            await unbanUserAccount(targetUserId);
+            setGlobalToast(`${targetUserId} のBANを解除しました`);
+          }}
+          onUpdateRoomModeration={async (settings) => {
+            if (!activeRoom) return;
+            await updateRoomModerationSettings({
+              roomDocId: activeRoom.roomId,
+              roomName: activeRoom.name,
+              ...settings,
+              lockedBy: userProfile.userId,
+            });
+            setGlobalToast('ルームのモデレーション設定を更新しました');
           }}
         />
       )}

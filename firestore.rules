@@ -21,7 +21,7 @@ service cloud.firestore {
 
     function isValidUserProfile(data) {
       return data.keys().hasAll(['userId', 'nickname', 'statusMessage', 'avatarUrl', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['userId', 'nickname', 'statusMessage', 'avatarUrl', 'isOwner', 'ownerStyle', 'ownerTitle', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'nickname', 'statusMessage', 'avatarUrl', 'isOwner', 'ownerStyle', 'ownerTitle', 'ownerEpoch', 'createdAt', 'updatedAt'])
         && isValidId(data.userId)
         && data.nickname is string && data.nickname.size() >= 1 && data.nickname.size() <= 40
         && data.statusMessage is string && data.statusMessage.size() <= 100
@@ -29,13 +29,14 @@ service cloud.firestore {
         && (!('isOwner' in data) || data.isOwner is bool)
         && (!('ownerStyle' in data) || (data.ownerStyle is string && data.ownerStyle.size() <= 32))
         && (!('ownerTitle' in data) || (data.ownerTitle is string && data.ownerTitle.size() <= 24))
+        && (!('ownerEpoch' in data) || (data.ownerEpoch is number && data.ownerEpoch >= 0 && data.ownerEpoch <= 1000))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
     function isValidFriendEntry(data) {
       return data.keys().hasAll(['friendId', 'ownerId', 'nickname', 'statusMessage', 'avatarUrl', 'roomId', 'addedAt'])
-        && data.keys().hasOnly(['friendId', 'ownerId', 'nickname', 'statusMessage', 'avatarUrl', 'isOwner', 'ownerStyle', 'ownerTitle', 'roomId', 'addedAt'])
+        && data.keys().hasOnly(['friendId', 'ownerId', 'nickname', 'statusMessage', 'avatarUrl', 'isOwner', 'ownerStyle', 'ownerTitle', 'ownerEpoch', 'roomId', 'addedAt'])
         && isValidId(data.friendId)
         && isValidId(data.ownerId)
         && data.nickname is string && data.nickname.size() >= 1 && data.nickname.size() <= 40
@@ -44,6 +45,7 @@ service cloud.firestore {
         && (!('isOwner' in data) || data.isOwner is bool)
         && (!('ownerStyle' in data) || (data.ownerStyle is string && data.ownerStyle.size() <= 32))
         && (!('ownerTitle' in data) || (data.ownerTitle is string && data.ownerTitle.size() <= 24))
+        && (!('ownerEpoch' in data) || (data.ownerEpoch is number && data.ownerEpoch >= 0 && data.ownerEpoch <= 1000))
         && isValidId(data.roomId)
         && data.addedAt is timestamp;
     }
@@ -99,6 +101,7 @@ service cloud.firestore {
           'roomId', 'type', 'name', 'memberIds',
           'lastMessageText', 'lastMessageAtMs', 'lastSenderId',
           'pinnedMessageId', 'pinnedPreview', 'pinnedSenderName',
+          'isLocked', 'slowModeSec', 'lockedBy',
           'createdAt', 'updatedAt'
         ])
         && isValidId(data.roomId)
@@ -113,6 +116,9 @@ service cloud.firestore {
         && data.pinnedMessageId is string && data.pinnedMessageId.size() <= 64
         && data.pinnedPreview is string && data.pinnedPreview.size() <= 120
         && data.pinnedSenderName is string && data.pinnedSenderName.size() <= 40
+        && (!('isLocked' in data) || data.isLocked is bool)
+        && (!('slowModeSec' in data) || (data.slowModeSec is number && data.slowModeSec >= 0 && data.slowModeSec <= 600))
+        && (!('lockedBy' in data) || (data.lockedBy is string && data.lockedBy.size() <= 64))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -137,7 +143,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'id', 'roomId', 'senderId', 'senderName', 'senderAvatarUrl',
-          'senderIsOwner', 'senderOwnerStyle', 'senderOwnerTitle',
+          'senderIsOwner', 'senderOwnerStyle', 'senderOwnerTitle', 'senderOwnerEpoch',
           'type', 'text', 'imageUrl', 'stickerId',
           'audioUrl', 'audioDurationSec', 'ttlSeconds', 'expireAtMs',
           'replyTo', 'reactions', 'readBy', 'editedAtMs', 'createdAt', 'updatedAt'
@@ -150,6 +156,7 @@ service cloud.firestore {
         && (!('senderIsOwner' in data) || data.senderIsOwner is bool)
         && (!('senderOwnerStyle' in data) || (data.senderOwnerStyle is string && data.senderOwnerStyle.size() <= 32))
         && (!('senderOwnerTitle' in data) || (data.senderOwnerTitle is string && data.senderOwnerTitle.size() <= 24))
+        && (!('senderOwnerEpoch' in data) || (data.senderOwnerEpoch is number && data.senderOwnerEpoch >= 0 && data.senderOwnerEpoch <= 1000))
         && (!('editedAtMs' in data) || (data.editedAtMs is number && data.editedAtMs >= 0))
         && data.type in ['text', 'image', 'sticker', 'voice']
         && data.text is string && data.text.size() <= 2000
@@ -271,6 +278,51 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidCustomSticker(data) {
+      return data.keys().hasAll(['stickerId', 'scope', 'label', 'keywords', 'imageUrl', 'creatorId', 'creatorName', 'createdAtMs', 'createdAt'])
+        && data.keys().hasOnly(['stickerId', 'scope', 'label', 'keywords', 'imageUrl', 'creatorId', 'creatorName', 'createdAtMs', 'createdAt'])
+        && isValidId(data.stickerId)
+        && data.scope == 'global'
+        && data.label is string && data.label.size() >= 1 && data.label.size() <= 32
+        && data.keywords is list && data.keywords.size() <= 8
+        && (data.keywords.size() == 0 || (data.keywords[0] is string && data.keywords[0].size() <= 24))
+        && data.imageUrl is string && data.imageUrl.size() >= 1 && data.imageUrl.size() <= 350000
+        && data.imageUrl.matches('^(https://|data:image/).*')
+        && isValidId(data.creatorId)
+        && data.creatorName is string && data.creatorName.size() >= 1 && data.creatorName.size() <= 40
+        && data.createdAtMs is number && data.createdAtMs >= 0
+        && data.createdAt is timestamp;
+    }
+
+    function isValidUserBan(data) {
+      return data.keys().hasAll(['userId', 'scope', 'bannedUntilMs', 'durationLabel', 'reason', 'bannedBy', 'bannedByName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'scope', 'bannedUntilMs', 'durationLabel', 'reason', 'bannedBy', 'bannedByName', 'createdAt', 'updatedAt'])
+        && isValidId(data.userId)
+        && data.scope == 'global'
+        && data.bannedUntilMs is number && data.bannedUntilMs >= 0
+        && data.durationLabel is string && data.durationLabel.size() >= 1 && data.durationLabel.size() <= 40
+        && data.reason is string && data.reason.size() <= 160
+        && isValidId(data.bannedBy)
+        && data.bannedByName is string && data.bannedByName.size() >= 1 && data.bannedByName.size() <= 40
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRoomPresence(data) {
+      return data.keys().hasAll(['userId', 'roomId', 'nickname', 'avatarUrl', 'lastActiveAtMs', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'roomId', 'nickname', 'avatarUrl', 'isOwner', 'ownerStyle', 'ownerTitle', 'ownerEpoch', 'lastActiveAtMs', 'updatedAt'])
+        && isValidId(data.userId)
+        && isValidId(data.roomId)
+        && data.nickname is string && data.nickname.size() >= 1 && data.nickname.size() <= 40
+        && data.avatarUrl is string && data.avatarUrl.size() <= 180000
+        && (!('isOwner' in data) || data.isOwner is bool)
+        && (!('ownerStyle' in data) || (data.ownerStyle is string && data.ownerStyle.size() <= 32))
+        && (!('ownerTitle' in data) || (data.ownerTitle is string && data.ownerTitle.size() <= 24))
+        && (!('ownerEpoch' in data) || (data.ownerEpoch is number && data.ownerEpoch >= 0 && data.ownerEpoch <= 1000))
+        && data.lastActiveAtMs is number && data.lastActiveAtMs >= 0
+        && data.updatedAt is timestamp;
+    }
+
     match /users/{userId} {
       allow get: if isValidId(userId);
       allow list: if false;
@@ -286,7 +338,7 @@ service cloud.firestore {
         && incoming().userId == existing().userId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['nickname', 'statusMessage', 'avatarUrl', 'isOwner', 'ownerStyle', 'ownerTitle', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['nickname', 'statusMessage', 'avatarUrl', 'isOwner', 'ownerStyle', 'ownerTitle', 'ownerEpoch', 'updatedAt']);
 
       allow delete: if false;
 
@@ -309,7 +361,7 @@ service cloud.firestore {
           && incoming().friendId == existing().friendId
           && incoming().roomId == existing().roomId
           && incoming().addedAt == existing().addedAt
-          && incoming().diff(existing()).affectedKeys().hasOnly(['nickname', 'statusMessage', 'avatarUrl', 'isOwner', 'ownerStyle', 'ownerTitle']);
+          && incoming().diff(existing()).affectedKeys().hasOnly(['nickname', 'statusMessage', 'avatarUrl', 'isOwner', 'ownerStyle', 'ownerTitle', 'ownerEpoch']);
 
         allow delete: if isValidId(userId) && isValidId(friendId);
       }
@@ -401,6 +453,7 @@ service cloud.firestore {
           'name', 'memberIds',
           'lastMessageText', 'lastMessageAtMs', 'lastSenderId',
           'pinnedMessageId', 'pinnedPreview', 'pinnedSenderName',
+          'isLocked', 'slowModeSec', 'lockedBy',
           'updatedAt'
         ]);
 
@@ -612,6 +665,66 @@ service cloud.firestore {
           && incoming().diff(existing()).affectedKeys().hasOnly(['nickname', 'isTyping', 'updatedAt']);
         allow delete: if isValidId(roomId) && isValidId(typingUserId);
       }
+
+      match /presence/{presenceUserId} {
+        allow get: if isValidId(roomId) && isValidId(presenceUserId);
+        allow list: if isValidId(roomId) && resource.data.roomId == roomId;
+        allow create: if isValidId(roomId)
+          && isValidId(presenceUserId)
+          && isValidRoomPresence(incoming())
+          && incoming().userId == presenceUserId
+          && incoming().roomId == roomId
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/rooms/$(roomId));
+        allow update: if isValidId(roomId)
+          && isValidId(presenceUserId)
+          && isValidRoomPresence(incoming())
+          && incoming().userId == existing().userId
+          && incoming().roomId == existing().roomId
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'nickname', 'avatarUrl', 'isOwner', 'ownerStyle', 'ownerTitle', 'ownerEpoch', 'lastActiveAtMs', 'updatedAt'
+          ]);
+        allow delete: if isValidId(roomId) && isValidId(presenceUserId);
+      }
+    }
+
+    match /customStickers/{stickerId} {
+      allow get: if isValidId(stickerId);
+      allow list: if resource.data.scope == 'global';
+
+      allow create: if isValidId(stickerId)
+        && isValidCustomSticker(incoming())
+        && incoming().stickerId == stickerId
+        && incoming().scope == 'global'
+        && incoming().createdAt == request.time;
+
+      allow update: if false;
+      allow delete: if isValidId(stickerId);
+    }
+
+    match /bans/{userId} {
+      allow get: if isValidId(userId);
+      allow list: if resource.data.scope == 'global';
+
+      allow create: if isValidId(userId)
+        && isValidUserBan(incoming())
+        && incoming().userId == userId
+        && incoming().scope == 'global'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(userId)
+        && isValidUserBan(incoming())
+        && incoming().userId == existing().userId
+        && incoming().scope == 'global'
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'bannedUntilMs', 'durationLabel', 'reason', 'bannedBy', 'bannedByName', 'updatedAt'
+        ]);
+
+      allow delete: if isValidId(userId);
     }
   }
 }

@@ -43,6 +43,7 @@ interface TalksTabProps {
   mutedRoomIds?: string[];
   activeRoomId: string | null;
   viewerIsOwner?: boolean;
+  canViewUserIds?: boolean;
   showInlineUserIds?: boolean;
   onOpenOwnerConsole?: () => void;
   onOpenRoom: (room: RoomSummary) => void;
@@ -71,6 +72,7 @@ export function TalksTab({
   mutedRoomIds = [],
   activeRoomId,
   viewerIsOwner = false,
+  canViewUserIds,
   showInlineUserIds = true,
   onOpenOwnerConsole,
   onOpenRoom,
@@ -522,7 +524,7 @@ export function TalksTab({
                         </span>
                       )}
                     </div>
-                    {viewerIsOwner && showInlineUserIds && !room.isKeepMemo && (
+                    {(canViewUserIds ?? viewerIsOwner) && showInlineUserIds && !room.isKeepMemo && (
                       <div className="mb-0.5">
                         <OwnerIdChip userId={room.peerId} compact interactive={false} />
                       </div>

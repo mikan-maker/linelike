@@ -76,6 +76,12 @@ export function getOwnerStyleConfig(styleId?: OwnerStyleId | string | null): Own
   return OWNER_STYLES.find((s) => s.id === styleId) ?? OWNER_STYLES[0];
 }
 
+export const CURRENT_OWNER_EPOCH = 2;
+
+export function isEffectiveOwner(isOwner: unknown, ownerEpoch: unknown): boolean {
+  return isOwner === true && ownerEpoch === CURRENT_OWNER_EPOCH;
+}
+
 export interface ChatUserProfile {
   userId: string;
   nickname: string;
@@ -84,6 +90,7 @@ export interface ChatUserProfile {
   isOwner?: boolean;
   ownerStyle?: OwnerStyleId;
   ownerTitle?: string;
+  ownerEpoch?: number;
 }
 
 export interface RecentAccount {
@@ -94,6 +101,7 @@ export interface RecentAccount {
   isOwner?: boolean;
   ownerStyle?: OwnerStyleId;
   ownerTitle?: string;
+  ownerEpoch?: number;
 }
 
 export interface FriendEntry {
@@ -107,6 +115,7 @@ export interface FriendEntry {
   isOwner?: boolean;
   ownerStyle?: OwnerStyleId;
   ownerTitle?: string;
+  ownerEpoch?: number;
 }
 
 export interface RoomSummary {
@@ -121,6 +130,9 @@ export interface RoomSummary {
   pinnedPreview: string;
   pinnedSenderName: string;
   isPinned: boolean;
+  isLocked?: boolean;
+  slowModeSec?: number;
+  lockedBy?: string;
 }
 
 export interface ReplyRef {
@@ -138,6 +150,7 @@ export interface ChatMessage {
   senderIsOwner?: boolean;
   senderOwnerStyle?: OwnerStyleId;
   senderOwnerTitle?: string;
+  senderOwnerEpoch?: number;
   type: 'text' | 'image' | 'sticker' | 'voice';
   text: string;
   imageUrl: string;
@@ -335,6 +348,8 @@ const STORAGE_CHAT_PREFS_KEY = 'line_webchat_prefs_v1';
 const STORAGE_FAVORITE_FRIENDS_KEY = 'line_webchat_fav_friends_v1';
 const STORAGE_FRIEND_ALIASES_KEY = 'line_webchat_friend_aliases_v1';
 const STORAGE_OWNER_PREFS_KEY = 'line_webchat_owner_prefs_v1';
+const STORAGE_VIP_PREFS_KEY = 'line_webchat_vip_prefs_v1';
+const STORAGE_IMAGE_SEND_TIMESTAMPS_KEY = 'line_webchat_image_send_ts_v1';
 const STORAGE_BOOKMARKS_PREFIX = 'line_webchat_bookmarks_v1_';
 const STORAGE_NOTIF_HISTORY_PREFIX = 'line_webchat_notif_history_v1_';
 
@@ -823,7 +838,8 @@ export function loadStoredUserProfile(): ChatUserProfile | null {
       typeof parsed.nickname === 'string' &&
       parsed.nickname.trim().length > 0
     ) {
-      return {
+      const effectiveOwner = isEffectiveOwner(parsed.isOwner, parsed.ownerEpoch);
+      const profile: ChatUserProfile = {
         userId: parsed.userId,
         nickname: sanitizeNickname(parsed.nickname),
         statusMessage:
@@ -831,13 +847,22 @@ export function loadStoredUserProfile(): ChatUserProfile | null {
             ? sanitizeStatusMessage(parsed.statusMessage)
             : '',
         avatarUrl: typeof parsed.avatarUrl === 'string' ? parsed.avatarUrl : '',
-        isOwner: parsed.isOwner === true,
+        isOwner: effectiveOwner,
         ownerStyle: isValidOwnerStyle(parsed.ownerStyle) ? parsed.ownerStyle : DEFAULT_OWNER_STYLE,
         ownerTitle:
           typeof parsed.ownerTitle === 'string' && parsed.ownerTitle.trim()
             ? sanitizeOwnerTitle(parsed.ownerTitle)
             : DEFAULT_OWNER_TITLE,
+        ownerEpoch: effectiveOwner ? CURRENT_OWNER_EPOCH : undefined,
       };
+      if (parsed.isOwner === true && !effectiveOwner) {
+        try {
+          window.localStorage.setItem(STORAGE_USER_KEY, JSON.stringify(profile));
+        } catch {
+          // Ignore storage quota errors
+        }
+      }
+      return profile;
     }
     return null;
   } catch {
@@ -852,6 +877,7 @@ export function loadRecentAccounts(): RecentAccount[] {
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
     const list: RecentAccount[] = [];
+    let needsCleanupWrite = false;
     for (const item of parsed) {
       if (
         item &&
@@ -861,6 +887,10 @@ export function loadRecentAccounts(): RecentAccount[] {
         typeof item.nickname === 'string' &&
         item.nickname.trim().length > 0
       ) {
+        const effectiveOwner = isEffectiveOwner(item.isOwner, item.ownerEpoch);
+        if (item.isOwner === true && !effectiveOwner) {
+          needsCleanupWrite = true;
+        }
         list.push({
           userId: item.userId,
           nickname: sanitizeNickname(item.nickname),
@@ -869,16 +899,25 @@ export function loadRecentAccounts(): RecentAccount[] {
             typeof item.lastUsedAtMs === 'number' && Number.isFinite(item.lastUsedAtMs)
               ? item.lastUsedAtMs
               : 0,
-          isOwner: item.isOwner === true,
+          isOwner: effectiveOwner,
           ownerStyle: isValidOwnerStyle(item.ownerStyle) ? item.ownerStyle : DEFAULT_OWNER_STYLE,
           ownerTitle:
             typeof item.ownerTitle === 'string' && item.ownerTitle.trim()
               ? sanitizeOwnerTitle(item.ownerTitle)
               : DEFAULT_OWNER_TITLE,
+          ownerEpoch: effectiveOwner ? CURRENT_OWNER_EPOCH : undefined,
         });
       }
     }
-    return list.sort((a, b) => b.lastUsedAtMs - a.lastUsedAtMs).slice(0, 8);
+    const sorted = list.sort((a, b) => b.lastUsedAtMs - a.lastUsedAtMs).slice(0, 8);
+    if (needsCleanupWrite) {
+      try {
+        window.localStorage.setItem(STORAGE_RECENT_ACCOUNTS_KEY, JSON.stringify(sorted));
+      } catch {
+        // Ignore storage quota errors
+      }
+    }
+    return sorted;
   } catch {
     return [];
   }
@@ -886,14 +925,16 @@ export function loadRecentAccounts(): RecentAccount[] {
 
 export function saveRecentAccount(profile: ChatUserProfile): RecentAccount[] {
   const existing = loadRecentAccounts().filter((acc) => acc.userId !== profile.userId);
+  const effectiveOwner = isEffectiveOwner(profile.isOwner, profile.ownerEpoch);
   const entry: RecentAccount = {
     userId: profile.userId,
     nickname: sanitizeNickname(profile.nickname) || 'ゲスト',
     avatarUrl: profile.avatarUrl.slice(0, 180000),
     lastUsedAtMs: Date.now(),
-    isOwner: Boolean(profile.isOwner),
+    isOwner: effectiveOwner,
     ownerStyle: isValidOwnerStyle(profile.ownerStyle) ? profile.ownerStyle : DEFAULT_OWNER_STYLE,
     ownerTitle: sanitizeOwnerTitle(profile.ownerTitle || DEFAULT_OWNER_TITLE) || DEFAULT_OWNER_TITLE,
+    ownerEpoch: effectiveOwner ? CURRENT_OWNER_EPOCH : undefined,
   };
   const next = [entry, ...existing].slice(0, 8);
   try {
@@ -923,6 +964,7 @@ export function saveUserProfile(
     isOwner?: boolean;
     ownerStyle?: OwnerStyleId;
     ownerTitle?: string;
+    ownerEpoch?: number;
   }
 ): ChatUserProfile {
   const cleanName = sanitizeNickname(nickname);
@@ -931,6 +973,10 @@ export function saveUserProfile(
     existingUserId && isValidEntityId(existingUserId)
       ? existingUserId
       : generateRandomId('u');
+  const effectiveOwner = isEffectiveOwner(
+    options?.isOwner,
+    options?.ownerEpoch ?? (options?.isOwner ? CURRENT_OWNER_EPOCH : undefined)
+  );
   const profile: ChatUserProfile = {
     userId,
     nickname: cleanName,
@@ -939,12 +985,13 @@ export function saveUserProfile(
         ? sanitizeStatusMessage(options.statusMessage)
         : DEFAULT_STATUS_MESSAGE,
     avatarUrl: options?.avatarUrl ?? '',
-    isOwner: options?.isOwner ?? false,
+    isOwner: effectiveOwner,
     ownerStyle: isValidOwnerStyle(options?.ownerStyle) ? options.ownerStyle : DEFAULT_OWNER_STYLE,
     ownerTitle:
       options?.ownerTitle !== undefined
         ? sanitizeOwnerTitle(options.ownerTitle) || DEFAULT_OWNER_TITLE
         : DEFAULT_OWNER_TITLE,
+    ownerEpoch: effectiveOwner ? CURRENT_OWNER_EPOCH : undefined,
   };
   try {
     window.localStorage.setItem(STORAGE_USER_KEY, JSON.stringify(profile));
@@ -1785,8 +1832,66 @@ export function verifyOwnerPassword(candidate: string): boolean {
   return diff === 0;
 }
 
+const VIP_PASSWORD_SALT = 'line_webchat_vip_salt_2026:';
+const VIP_PASSWORD_SHA256 =
+  '48d47e500ad64d44f026542a60ae08af15d03cd1267992a6b3485457037c4bb4';
+
+export function verifyVipPassword(candidate: string): boolean {
+  const trimmed = candidate.trim();
+  if (!trimmed) return false;
+  const digest = sha256Hex(`${VIP_PASSWORD_SALT}${trimmed}`);
+  if (digest.length !== VIP_PASSWORD_SHA256.length) return false;
+  let diff = 0;
+  for (let i = 0; i < digest.length; i++) {
+    diff |= digest.charCodeAt(i) ^ VIP_PASSWORD_SHA256.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+export interface VipPreferences {
+  isVip: boolean;
+  showInlineUserIds: boolean;
+  unlockedAtMs: number;
+}
+
+export const DEFAULT_VIP_PREFERENCES: VipPreferences = {
+  isVip: false,
+  showInlineUserIds: true,
+  unlockedAtMs: 0,
+};
+
+export function loadVipPreferences(): VipPreferences {
+  try {
+    const raw = safeGetItem(STORAGE_VIP_PREFS_KEY);
+    if (!raw) return { ...DEFAULT_VIP_PREFERENCES };
+    const parsed = JSON.parse(raw) as Partial<VipPreferences>;
+    return {
+      isVip: parsed.isVip === true,
+      showInlineUserIds:
+        typeof parsed.showInlineUserIds === 'boolean' ? parsed.showInlineUserIds : true,
+      unlockedAtMs:
+        typeof parsed.unlockedAtMs === 'number' && Number.isFinite(parsed.unlockedAtMs)
+          ? parsed.unlockedAtMs
+          : 0,
+    };
+  } catch {
+    return { ...DEFAULT_VIP_PREFERENCES };
+  }
+}
+
+export function saveVipPreferences(prefs: VipPreferences): VipPreferences {
+  const clean: VipPreferences = {
+    isVip: Boolean(prefs.isVip),
+    showInlineUserIds: Boolean(prefs.showInlineUserIds),
+    unlockedAtMs: Number.isFinite(prefs.unlockedAtMs) ? prefs.unlockedAtMs : 0,
+  };
+  safeSetItem(STORAGE_VIP_PREFS_KEY, JSON.stringify(clean));
+  return clean;
+}
+
 export interface OwnerPreferences {
   isOwner: boolean;
+  ownerEpoch: number;
   ownerStyle: OwnerStyleId;
   ownerTitle: string;
   showInlineUserIds: boolean;
@@ -1795,6 +1900,7 @@ export interface OwnerPreferences {
 
 export const DEFAULT_OWNER_PREFERENCES: OwnerPreferences = {
   isOwner: false,
+  ownerEpoch: CURRENT_OWNER_EPOCH,
   ownerStyle: DEFAULT_OWNER_STYLE,
   ownerTitle: DEFAULT_OWNER_TITLE,
   showInlineUserIds: true,
@@ -1806,8 +1912,10 @@ export function loadOwnerPreferences(): OwnerPreferences {
     const raw = safeGetItem(STORAGE_OWNER_PREFS_KEY);
     if (!raw) return { ...DEFAULT_OWNER_PREFERENCES };
     const parsed = JSON.parse(raw) as Partial<OwnerPreferences>;
-    return {
-      isOwner: parsed.isOwner === true,
+    const effectiveOwner = isEffectiveOwner(parsed.isOwner, parsed.ownerEpoch);
+    const result: OwnerPreferences = {
+      isOwner: effectiveOwner,
+      ownerEpoch: CURRENT_OWNER_EPOCH,
       ownerStyle: isValidOwnerStyle(parsed.ownerStyle) ? parsed.ownerStyle : DEFAULT_OWNER_STYLE,
       ownerTitle:
         typeof parsed.ownerTitle === 'string' && parsed.ownerTitle.trim()
@@ -1816,25 +1924,58 @@ export function loadOwnerPreferences(): OwnerPreferences {
       showInlineUserIds:
         typeof parsed.showInlineUserIds === 'boolean' ? parsed.showInlineUserIds : true,
       unlockedAtMs:
-        typeof parsed.unlockedAtMs === 'number' && Number.isFinite(parsed.unlockedAtMs)
+        effectiveOwner &&
+        typeof parsed.unlockedAtMs === 'number' &&
+        Number.isFinite(parsed.unlockedAtMs)
           ? parsed.unlockedAtMs
           : 0,
     };
+    if (parsed.isOwner === true && !effectiveOwner) {
+      // Wipe pre-epoch Owner registration immediately
+      safeSetItem(STORAGE_OWNER_PREFS_KEY, JSON.stringify(result));
+    }
+    return result;
   } catch {
     return { ...DEFAULT_OWNER_PREFERENCES };
   }
 }
 
 export function saveOwnerPreferences(prefs: OwnerPreferences): OwnerPreferences {
+  const effectiveOwner = isEffectiveOwner(
+    prefs.isOwner,
+    prefs.ownerEpoch ?? (prefs.isOwner ? CURRENT_OWNER_EPOCH : undefined)
+  );
   const clean: OwnerPreferences = {
-    isOwner: Boolean(prefs.isOwner),
+    isOwner: effectiveOwner,
+    ownerEpoch: CURRENT_OWNER_EPOCH,
     ownerStyle: isValidOwnerStyle(prefs.ownerStyle) ? prefs.ownerStyle : DEFAULT_OWNER_STYLE,
     ownerTitle: sanitizeOwnerTitle(prefs.ownerTitle) || DEFAULT_OWNER_TITLE,
     showInlineUserIds: Boolean(prefs.showInlineUserIds),
-    unlockedAtMs: Number.isFinite(prefs.unlockedAtMs) ? prefs.unlockedAtMs : 0,
+    unlockedAtMs: effectiveOwner && Number.isFinite(prefs.unlockedAtMs) ? prefs.unlockedAtMs : 0,
   };
   safeSetItem(STORAGE_OWNER_PREFS_KEY, JSON.stringify(clean));
   return clean;
+}
+
+export interface RoomPresenceEntry {
+  userId: string;
+  roomId: string;
+  nickname: string;
+  avatarUrl: string;
+  isOwner: boolean;
+  ownerStyle?: OwnerStyleId;
+  ownerTitle?: string;
+  ownerEpoch?: number;
+  lastActiveAtMs: number;
+}
+
+export const ROOM_PRESENCE_ONLINE_WINDOW_MS = 90_000;
+
+export function isPresenceOnline(
+  entry: Pick<RoomPresenceEntry, 'lastActiveAtMs'>,
+  nowMs: number = Date.now()
+): boolean {
+  return entry.lastActiveAtMs > 0 && nowMs - entry.lastActiveAtMs <= ROOM_PRESENCE_ONLINE_WINDOW_MS;
 }
 
 export interface DiscoveredUserEntry {
@@ -1842,12 +1983,13 @@ export interface DiscoveredUserEntry {
   nickname: string;
   avatarUrl: string;
   statusMessage: string;
-  source: 'self' | 'friend' | 'room' | 'message' | 'recent' | 'ai';
+  source: 'self' | 'friend' | 'room' | 'message' | 'recent' | 'ai' | 'presence';
   isOwner: boolean;
   ownerStyle?: OwnerStyleId;
   ownerTitle?: string;
   roomIds: string[];
   lastSeenAtMs: number;
+  isOnlineInRoom?: boolean;
 }
 
 export function collectDiscoveredUsers(params: {
@@ -1857,6 +1999,8 @@ export function collectDiscoveredUsers(params: {
   recentAccounts: ReadonlyArray<RecentAccount>;
   activeRoomMessages?: ReadonlyArray<ChatMessage>;
   fetchedProfiles?: Record<string, ChatUserProfile>;
+  roomPresence?: ReadonlyArray<RoomPresenceEntry>;
+  nowMs?: number;
 }): DiscoveredUserEntry[] {
   const {
     selfProfile,
@@ -1865,6 +2009,8 @@ export function collectDiscoveredUsers(params: {
     recentAccounts,
     activeRoomMessages = [],
     fetchedProfiles = {},
+    roomPresence = [],
+    nowMs = Date.now(),
   } = params;
   const map = new Map<string, DiscoveredUserEntry>();
 
@@ -1879,6 +2025,7 @@ export function collectDiscoveredUsers(params: {
     ownerTitle?: string;
     roomId?: string;
     lastSeenAtMs?: number;
+    isOnlineInRoom?: boolean;
   }) => {
     const uid = entry.userId?.trim();
     if (!uid || !isValidEntityId(uid)) return;
@@ -1893,11 +2040,12 @@ export function collectDiscoveredUsers(params: {
       avatarUrl: entry.avatarUrl ?? prev?.avatarUrl ?? '',
       statusMessage: entry.statusMessage ?? prev?.statusMessage ?? '',
       source: prev?.source === 'self' ? 'self' : prev?.source === 'friend' ? 'friend' : entry.source,
-      isOwner: entry.isOwner ?? prev?.isOwner ?? false,
+      isOwner: Boolean(entry.isOwner || prev?.isOwner),
       ownerStyle: entry.ownerStyle ?? prev?.ownerStyle,
       ownerTitle: entry.ownerTitle ?? prev?.ownerTitle,
       roomIds: nextRoomIds,
       lastSeenAtMs: Math.max(prev?.lastSeenAtMs ?? 0, entry.lastSeenAtMs ?? 0),
+      isOnlineInRoom: Boolean(entry.isOnlineInRoom || prev?.isOnlineInRoom),
     });
   };
 
@@ -1907,11 +2055,26 @@ export function collectDiscoveredUsers(params: {
     avatarUrl: selfProfile.avatarUrl,
     statusMessage: selfProfile.statusMessage,
     source: 'self',
-    isOwner: Boolean(selfProfile.isOwner),
+    isOwner: isEffectiveOwner(selfProfile.isOwner, selfProfile.ownerEpoch),
     ownerStyle: selfProfile.ownerStyle,
     ownerTitle: selfProfile.ownerTitle,
-    lastSeenAtMs: Date.now(),
+    lastSeenAtMs: nowMs,
   });
+
+  for (const p of roomPresence) {
+    upsert({
+      userId: p.userId,
+      nickname: p.nickname,
+      avatarUrl: p.avatarUrl,
+      source: 'presence',
+      isOwner: isEffectiveOwner(p.isOwner, p.ownerEpoch),
+      ownerStyle: p.ownerStyle,
+      ownerTitle: p.ownerTitle,
+      roomId: p.roomId,
+      lastSeenAtMs: p.lastActiveAtMs,
+      isOnlineInRoom: isPresenceOnline(p, nowMs),
+    });
+  }
 
   for (const f of friends) {
     upsert({
@@ -1920,7 +2083,7 @@ export function collectDiscoveredUsers(params: {
       avatarUrl: f.avatarUrl,
       statusMessage: f.statusMessage,
       source: 'friend',
-      isOwner: Boolean(f.isOwner),
+      isOwner: isEffectiveOwner(f.isOwner, f.ownerEpoch),
       ownerStyle: f.ownerStyle,
       ownerTitle: f.ownerTitle,
       roomId: f.roomId,
@@ -1953,7 +2116,7 @@ export function collectDiscoveredUsers(params: {
       nickname: acc.nickname,
       avatarUrl: acc.avatarUrl,
       source: 'recent',
-      isOwner: Boolean(acc.isOwner),
+      isOwner: isEffectiveOwner(acc.isOwner, acc.ownerEpoch),
       ownerStyle: acc.ownerStyle,
       ownerTitle: acc.ownerTitle,
       lastSeenAtMs: acc.lastUsedAtMs,
@@ -1966,7 +2129,7 @@ export function collectDiscoveredUsers(params: {
       nickname: m.senderName,
       avatarUrl: m.senderAvatarUrl,
       source: m.senderId === AI_FRIEND_USER_ID ? 'ai' : 'message',
-      isOwner: Boolean(m.senderIsOwner),
+      isOwner: isEffectiveOwner(m.senderIsOwner, m.senderOwnerEpoch),
       ownerStyle: m.senderOwnerStyle,
       ownerTitle: m.senderOwnerTitle,
       roomId: m.roomId,
@@ -1990,7 +2153,7 @@ export function collectDiscoveredUsers(params: {
       avatarUrl: profile.avatarUrl,
       statusMessage: profile.statusMessage,
       source: profile.userId === AI_FRIEND_USER_ID ? 'ai' : 'room',
-      isOwner: Boolean(profile.isOwner),
+      isOwner: isEffectiveOwner(profile.isOwner, profile.ownerEpoch),
       ownerStyle: profile.ownerStyle,
       ownerTitle: profile.ownerTitle,
     });
@@ -1998,10 +2161,11 @@ export function collectDiscoveredUsers(params: {
 
   const priority = (u: DiscoveredUserEntry): number => {
     if (u.userId === selfProfile.userId) return 0;
-    if (u.isOwner) return 1;
-    if (u.source === 'friend') return 2;
-    if (u.userId.startsWith('u_')) return 3;
-    return 4;
+    if (u.isOnlineInRoom) return 1;
+    if (u.isOwner) return 2;
+    if (u.source === 'friend') return 3;
+    if (u.userId.startsWith('u_')) return 4;
+    return 5;
   };
 
   return Array.from(map.values()).sort(
@@ -2213,5 +2377,206 @@ export function buildRewriteDraftPrompt(draft: string, tone: RewriteToneId): str
         ? '親しい友人に送るような温かく柔らかいLINE風の日本語'
         : '要点を絞ってスッキリ短くまとめた分かりやすい日本語';
   return `次の下書きメッセージを「${toneInstruction}」に整えてください。書き換えたメッセージ本文のみを1つ返してください（前置き不要）。\n\n${clean}`;
+}
+
+// --- Timed BANs, Room Moderation (Lock / Slow Mode), Custom Stickers & Image Spam Limiter ---
+
+export interface UserBanRecord {
+  userId: string;
+  bannedUntilMs: number;
+  durationLabel: string;
+  reason: string;
+  bannedBy: string;
+  bannedByName: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export const BAN_DURATION_OPTIONS = [
+  { id: '5m', label: '5分間', durationMs: 5 * 60 * 1000 },
+  { id: '10m', label: '10分間', durationMs: 10 * 60 * 1000 },
+  { id: '1h', label: '1時間', durationMs: 60 * 60 * 1000 },
+  { id: '24h', label: '24時間', durationMs: 24 * 60 * 60 * 1000 },
+  { id: '7d', label: '7日間', durationMs: 7 * 24 * 60 * 60 * 1000 },
+  { id: 'perm', label: '無期限（永久）', durationMs: 0 },
+] as const;
+
+export function computeBanUntilMs(durationMs: number, nowMs: number = Date.now()): number {
+  return durationMs <= 0 ? 0 : nowMs + durationMs;
+}
+
+export function isUserBanActive(
+  ban: Pick<UserBanRecord, 'bannedUntilMs'> | null | undefined,
+  nowMs: number = Date.now()
+): boolean {
+  if (!ban) return false;
+  if (ban.bannedUntilMs === 0) return true;
+  return ban.bannedUntilMs > nowMs;
+}
+
+export function formatBanRemaining(
+  ban: Pick<UserBanRecord, 'bannedUntilMs'> | null | undefined,
+  nowMs: number = Date.now()
+): string {
+  if (!ban) return '';
+  if (ban.bannedUntilMs === 0) return '無期限（永久）';
+  const diffMs = ban.bannedUntilMs - nowMs;
+  if (diffMs <= 0) return '解除済み';
+  const totalSec = Math.ceil(diffMs / 1000);
+  if (totalSec < 60) return `残り ${totalSec}秒`;
+  const totalMin = Math.floor(totalSec / 60);
+  const remSec = totalSec % 60;
+  if (totalMin < 60) {
+    return remSec > 0 ? `残り ${totalMin}分${remSec}秒` : `残り ${totalMin}分`;
+  }
+  const totalHr = Math.floor(totalMin / 60);
+  const remMin = totalMin % 60;
+  if (totalHr < 24) {
+    return remMin > 0 ? `残り ${totalHr}時間${remMin}分` : `残り ${totalHr}時間`;
+  }
+  const days = Math.floor(totalHr / 24);
+  const remHr = totalHr % 24;
+  return remHr > 0 ? `残り ${days}日${remHr}時間` : `残り ${days}日`;
+}
+
+export const SLOW_MODE_OPTIONS = [
+  { seconds: 0, label: 'オフ' },
+  { seconds: 5, label: '5秒間隔' },
+  { seconds: 15, label: '15秒間隔' },
+  { seconds: 30, label: '30秒間隔' },
+  { seconds: 60, label: '1分間隔' },
+] as const;
+
+export function evaluateSlowModeRemainingSec(params: {
+  slowModeSec?: number;
+  isOwner?: boolean;
+  lastSentAtMs: number;
+  nowMs?: number;
+}): number {
+  const { slowModeSec = 0, isOwner = false, lastSentAtMs, nowMs = Date.now() } = params;
+  if (isOwner || slowModeSec <= 0 || lastSentAtMs <= 0) return 0;
+  const unlockAtMs = lastSentAtMs + slowModeSec * 1000;
+  if (nowMs >= unlockAtMs) return 0;
+  return Math.max(1, Math.ceil((unlockAtMs - nowMs) / 1000));
+}
+
+export interface CustomStickerEntry {
+  stickerId: string;
+  label: string;
+  keywords: string[];
+  imageUrl: string;
+  creatorId: string;
+  creatorName: string;
+  createdAtMs: number;
+}
+
+export function sanitizeCustomStickerLabel(raw: string): string {
+  return raw.trim().slice(0, 32);
+}
+
+export function parseCustomStickerKeywords(raw: string, label?: string): string[] {
+  const tokens = raw
+    .split(/[\s,、#]+/)
+    .map((t) => t.trim().slice(0, 24))
+    .filter((t) => t.length > 0);
+  const combined = label && sanitizeCustomStickerLabel(label)
+    ? [sanitizeCustomStickerLabel(label).slice(0, 24), ...tokens]
+    : tokens;
+  const unique: string[] = [];
+  for (const item of combined) {
+    if (!unique.includes(item)) {
+      unique.push(item);
+      if (unique.length >= 8) break;
+    }
+  }
+  return unique;
+}
+
+export interface ImageRateEvaluation {
+  status: 'ok' | 'warning' | 'cooldown';
+  countLast60s: number;
+  countLast5m: number;
+  cooldownRemainingSec: number;
+  message: string;
+}
+
+const IMAGE_WINDOW_60S_MS = 60_000;
+const IMAGE_WINDOW_5M_MS = 300_000;
+const IMAGE_WARN_THRESHOLD_60S = 3;
+const IMAGE_LIMIT_THRESHOLD_60S = 6;
+const IMAGE_WARN_THRESHOLD_5M = 7;
+const IMAGE_LIMIT_THRESHOLD_5M = 12;
+
+export function evaluateImageSendRate(
+  timestamps: ReadonlyArray<number>,
+  nowMs: number = Date.now()
+): ImageRateEvaluation {
+  const recent5m = timestamps
+    .filter((ts) => Number.isFinite(ts) && ts <= nowMs && nowMs - ts < IMAGE_WINDOW_5M_MS)
+    .sort((a, b) => a - b);
+  const recent60s = recent5m.filter((ts) => nowMs - ts < IMAGE_WINDOW_60S_MS);
+  const countLast60s = recent60s.length;
+  const countLast5m = recent5m.length;
+
+  if (countLast60s >= IMAGE_LIMIT_THRESHOLD_60S || countLast5m >= IMAGE_LIMIT_THRESHOLD_5M) {
+    const unblockAt60s =
+      countLast60s >= IMAGE_LIMIT_THRESHOLD_60S
+        ? recent60s[countLast60s - IMAGE_LIMIT_THRESHOLD_60S] + IMAGE_WINDOW_60S_MS
+        : 0;
+    const unblockAt5m =
+      countLast5m >= IMAGE_LIMIT_THRESHOLD_5M
+        ? recent5m[countLast5m - IMAGE_LIMIT_THRESHOLD_5M] + IMAGE_WINDOW_5M_MS
+        : 0;
+    const unblockAt = Math.max(unblockAt60s, unblockAt5m);
+    const cooldownRemainingSec = Math.max(5, Math.ceil((unblockAt - nowMs) / 1000));
+    return {
+      status: 'cooldown',
+      countLast60s,
+      countLast5m,
+      cooldownRemainingSec,
+      message: `画像の連続送信が多すぎます（1分間に${countLast60s}枚）。あと約${cooldownRemainingSec}秒待ってから送信してください。`,
+    };
+  }
+
+  if (countLast60s >= IMAGE_WARN_THRESHOLD_60S || countLast5m >= IMAGE_WARN_THRESHOLD_5M) {
+    const remainingBeforeLimit = Math.max(1, IMAGE_LIMIT_THRESHOLD_60S - countLast60s);
+    return {
+      status: 'warning',
+      countLast60s,
+      countLast5m,
+      cooldownRemainingSec: 0,
+      message: `⚠️ 画像を連続で送りすぎています（直近1分に${countLast60s}枚・あと${remainingBeforeLimit}枚で一時送信制限がかかります）。`,
+    };
+  }
+
+  return {
+    status: 'ok',
+    countLast60s,
+    countLast5m,
+    cooldownRemainingSec: 0,
+    message: '',
+  };
+}
+
+export function loadRecentImageSendTimestamps(nowMs: number = Date.now()): number[] {
+  try {
+    const raw = safeGetItem(STORAGE_IMAGE_SEND_TIMESTAMPS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (ts): ts is number =>
+        typeof ts === 'number' && Number.isFinite(ts) && ts <= nowMs && nowMs - ts < IMAGE_WINDOW_5M_MS
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function recordImageSendTimestamp(nowMs: number = Date.now()): number[] {
+  const recent = loadRecentImageSendTimestamps(nowMs);
+  const next = [...recent, nowMs].slice(-20);
+  safeSetItem(STORAGE_IMAGE_SEND_TIMESTAMPS_KEY, JSON.stringify(next));
+  return next;
 }
 

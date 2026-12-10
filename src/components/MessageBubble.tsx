@@ -40,6 +40,7 @@ interface MessageBubbleProps {
   fontSize?: ChatFontSize;
   searchHighlightQuery?: string;
   viewerIsOwner?: boolean;
+  canViewUserIds?: boolean;
   showInlineUserIds?: boolean;
   darkTextOnBg?: boolean;
   onSelectMessage: (message: ChatMessage) => void;
@@ -108,6 +109,7 @@ export function MessageBubble({
   fontSize = 'md',
   searchHighlightQuery = '',
   viewerIsOwner = false,
+  canViewUserIds,
   showInlineUserIds = true,
   darkTextOnBg = false,
   onSelectMessage,
@@ -622,7 +624,7 @@ export function MessageBubble({
                 darkTextOnBg ? 'text-[#111E33]/90' : 'text-white/95 drop-shadow-xs'
               }`}
             />
-            {viewerIsOwner && showInlineUserIds && (
+            {(canViewUserIds ?? viewerIsOwner) && showInlineUserIds && (
               <OwnerIdChip
                 userId={message.senderId}
                 onDarkBg={!darkTextOnBg}

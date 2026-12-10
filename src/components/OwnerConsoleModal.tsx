@@ -1,52 +1,71 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
+  Ban,
   Check,
+  Clock,
   Copy,
   Crown,
   Download,
   Eye,
   EyeOff,
   Hash,
+  Lock,
   Megaphone,
   MessageCircle,
   Search,
+  ShieldAlert,
   ShieldCheck,
+  ShieldOff,
   Sparkles,
+  Unlock,
+  UserCheck,
   UserPlus,
   Users,
   X,
 } from 'lucide-react';
 import {
+  AI_FRIEND_USER_ID,
+  BAN_DURATION_OPTIONS,
   collectDiscoveredUsers,
   DEFAULT_OWNER_TITLE,
   deriveDmRoomId,
   deriveRoomDocId,
+  formatBanRemaining,
   formatRoomListTime,
+  isUserBanActive,
   loadRecentAccounts,
   OWNER_STYLES,
   sanitizeOwnerTitle,
+  SLOW_MODE_OPTIONS,
   type ChatMessage,
   type ChatUserProfile,
   type DiscoveredUserEntry,
   type FriendEntry,
   type OwnerPreferences,
   type OwnerStyleId,
+  type RoomPresenceEntry,
   type RoomSummary,
+  type UserBanRecord,
 } from '../utils/chatLogic';
 import { fetchMultipleUserProfiles, fetchUserProfileById } from '../services/chatService';
 import { Avatar } from './Avatar';
 import { OwnerBadgeChip, OwnerName } from './OwnerBadge';
 
-type ConsoleTab = 'users' | 'rooms' | 'style';
+export type OwnerConsoleTab = 'participants' | 'users' | 'bans' | 'rooms' | 'style';
 
 interface OwnerConsoleModalProps {
   isOpen: boolean;
+  initialTab?: OwnerConsoleTab;
+  prefillBanTarget?: { userId: string; nickname?: string } | null;
   profile: ChatUserProfile;
   ownerPrefs: OwnerPreferences;
   friends: FriendEntry[];
   rooms: RoomSummary[];
   activeRoom: { roomId: string; name: string; type: 'passphrase' | 'dm' | 'group' } | null;
+  activeRoomSummary?: RoomSummary | null;
   activeRoomMessages?: ChatMessage[];
+  activeRoomPresence?: RoomPresenceEntry[];
+  allBans?: UserBanRecord[];
   onClose: () => void;
   onUpdateOwnerPrefs: (next: OwnerPreferences) => Promise<void>;
   onOpenDirectDm: (targetId: string, nicknameHint?: string) => Promise<void>;
@@ -54,16 +73,32 @@ interface OwnerConsoleModalProps {
   onJoinPassphraseRoom: (passphrase: string) => void;
   onOpenExistingRoom: (room: RoomSummary) => void;
   onSendAnnouncement: (text: string, pinAnnouncement: boolean) => Promise<void>;
+  onBanUser?: (params: {
+    targetUserId: string;
+    durationMs: number;
+    durationLabel: string;
+    reason: string;
+  }) => Promise<void>;
+  onUnbanUser?: (targetUserId: string) => Promise<void>;
+  onUpdateRoomModeration?: (settings: {
+    isLocked?: boolean;
+    slowModeSec?: number;
+  }) => Promise<void>;
 }
 
 export function OwnerConsoleModal({
   isOpen,
+  initialTab = 'users',
+  prefillBanTarget = null,
   profile,
   ownerPrefs,
   friends,
   rooms,
   activeRoom,
+  activeRoomSummary = null,
   activeRoomMessages = [],
+  activeRoomPresence = [],
+  allBans = [],
   onClose,
   onUpdateOwnerPrefs,
   onOpenDirectDm,
@@ -71,8 +106,11 @@ export function OwnerConsoleModal({
   onJoinPassphraseRoom,
   onOpenExistingRoom,
   onSendAnnouncement,
+  onBanUser,
+  onUnbanUser,
+  onUpdateRoomModeration,
 }: OwnerConsoleModalProps) {
-  const [tab, setTab] = useState<ConsoleTab>('users');
+  const [tab, setTab] = useState<OwnerConsoleTab>(initialTab);
   const [searchQuery, setSearchQuery] = useState('');
   const [lookupInput, setLookupInput] = useState('');
   const [lookupLoading, setLookupLoading] = useState(false);
@@ -85,21 +123,47 @@ export function OwnerConsoleModal({
   const [pinAnnouncement, setPinAnnouncement] = useState(true);
   const [isSendingAnnouncement, setIsSendingAnnouncement] = useState(false);
   const [passphraseInput, setPassphraseInput] = useState('');
+  const [isUpdatingModeration, setIsUpdatingModeration] = useState(false);
+
+  // Timed BAN form state
+  const [banTargetId, setBanTargetId] = useState('');
+  const [banDurationId, setBanDurationId] = useState<string>(BAN_DURATION_OPTIONS[1].id);
+  const [banReason, setBanReason] = useState('');
+  const [isSubmittingBan, setIsSubmittingBan] = useState(false);
+  const [unbanningId, setUnbanningId] = useState<string | null>(null);
 
   const [titleDraft, setTitleDraft] = useState(ownerPrefs.ownerTitle || DEFAULT_OWNER_TITLE);
   const [consoleToast, setConsoleToast] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   useEffect(() => {
     setTitleDraft(ownerPrefs.ownerTitle || DEFAULT_OWNER_TITLE);
   }, [ownerPrefs.ownerTitle]);
 
   useEffect(() => {
+    if (!isOpen) return;
+    if (prefillBanTarget?.userId) {
+      setBanTargetId(prefillBanTarget.userId);
+      setTab('bans');
+    } else {
+      setTab(initialTab);
+    }
+    setNowMs(Date.now());
+  }, [initialTab, isOpen, prefillBanTarget]);
+
+  useEffect(() => {
+    if (!isOpen || (tab !== 'bans' && tab !== 'participants')) return;
+    const t = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(t);
+  }, [isOpen, tab]);
+
+  useEffect(() => {
     if (!consoleToast) return;
-    const t = window.setTimeout(() => setConsoleToast(null), 2400);
+    const t = window.setTimeout(() => setConsoleToast(null), 2600);
     return () => window.clearTimeout(t);
   }, [consoleToast]);
 
-  // Automatically resolve user profiles for any memberIds / readBy IDs seen across rooms & active messages
+  // Automatically resolve user profiles for any memberIds / readBy / presence / ban IDs
   useEffect(() => {
     if (!isOpen) return;
     const candidateIds = new Set<string>();
@@ -107,10 +171,13 @@ export function OwnerConsoleModal({
       r.memberIds.forEach((id) => candidateIds.add(id));
       if (r.lastSenderId) candidateIds.add(r.lastSenderId);
     });
+    activeRoomSummary?.memberIds.forEach((id) => candidateIds.add(id));
+    activeRoomPresence.forEach((p) => candidateIds.add(p.userId));
     activeRoomMessages.forEach((m) => {
       candidateIds.add(m.senderId);
       m.readBy.forEach((id) => candidateIds.add(id));
     });
+    allBans.forEach((b) => candidateIds.add(b.userId));
     friends.forEach((f) => candidateIds.add(f.friendId));
     const unresolved = Array.from(candidateIds).filter((id) => !fetchedProfiles[id]);
     if (unresolved.length === 0) return;
@@ -123,7 +190,16 @@ export function OwnerConsoleModal({
     return () => {
       active = false;
     };
-  }, [activeRoomMessages, fetchedProfiles, friends, isOpen, rooms]);
+  }, [
+    activeRoomMessages,
+    activeRoomPresence,
+    activeRoomSummary?.memberIds,
+    allBans,
+    fetchedProfiles,
+    friends,
+    isOpen,
+    rooms,
+  ]);
 
   const recentAccounts = useMemo(() => loadRecentAccounts(), [isOpen]);
 
@@ -136,9 +212,68 @@ export function OwnerConsoleModal({
         recentAccounts,
         activeRoomMessages,
         fetchedProfiles,
+        roomPresence: activeRoomPresence,
+        nowMs,
       }),
-    [activeRoomMessages, fetchedProfiles, friends, profile, recentAccounts, rooms]
+    [
+      activeRoomMessages,
+      activeRoomPresence,
+      fetchedProfiles,
+      friends,
+      nowMs,
+      profile,
+      recentAccounts,
+      rooms,
+    ]
   );
+
+  const activeRoomMeta = useMemo(
+    () =>
+      activeRoomSummary ??
+      (activeRoom ? rooms.find((r) => r.roomId === activeRoom.roomId) ?? null : null),
+    [activeRoom, activeRoomSummary, rooms]
+  );
+
+  const roomParticipants = useMemo(() => {
+    if (!activeRoom) return [];
+    const list = collectDiscoveredUsers({
+      selfProfile: profile,
+      friends: [],
+      rooms: activeRoomMeta
+        ? [activeRoomMeta]
+        : [
+            {
+              roomId: activeRoom.roomId,
+              name: activeRoom.name,
+              type: activeRoom.type,
+              memberIds: [],
+              lastMessageText: '',
+              lastSenderId: '',
+              lastMessageAtMs: 0,
+              isPinned: false,
+              pinnedMessageId: '',
+              pinnedPreview: '',
+              pinnedSenderName: '',
+            },
+          ],
+      recentAccounts: [],
+      activeRoomMessages,
+      fetchedProfiles,
+      roomPresence: activeRoomPresence,
+      nowMs,
+    });
+    return list.filter((u) => u.userId !== AI_FRIEND_USER_ID);
+  }, [activeRoom, activeRoomMessages, activeRoomMeta, activeRoomPresence, fetchedProfiles, nowMs, profile]);
+
+  const activeBanMap = useMemo(() => {
+    const map = new Map<string, UserBanRecord>();
+    for (const b of allBans) {
+      if (isUserBanActive(b, nowMs)) {
+        map.set(b.userId, b);
+      }
+    }
+    return map;
+  }, [allBans, nowMs]);
 
   const filteredUsers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -204,20 +339,83 @@ export function OwnerConsoleModal({
     }
   };
 
+  const handleSubmitBan = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!onBanUser) return;
+    const targetId = banTargetId.trim();
+    if (!targetId) {
+      setConsoleToast('BAN対象の u_... ID を入力または選択してください');
+      return;
+    }
+    const option =
+      BAN_DURATION_OPTIONS.find((opt) => opt.id === banDurationId) ??
+      BAN_DURATION_OPTIONS[1];
+    setIsSubmittingBan(true);
+    try {
+      await onBanUser({
+        targetUserId: targetId,
+        durationMs: option.durationMs,
+        durationLabel: option.label,
+        reason: banReason.trim(),
+      });
+      setBanTargetId('');
+      setBanReason('');
+      setConsoleToast(`${targetId} を「${option.label}」でBANしました`);
+    } catch (err) {
+      setConsoleToast(err instanceof Error ? err.message : 'BANの実行に失敗しました');
+    } finally {
+      setIsSubmittingBan(false);
+    }
+  };
+
+  const handleUnban = async (targetUserId: string) => {
+    if (!onUnbanUser) return;
+    setUnbanningId(targetUserId);
+    try {
+      await onUnbanUser(targetUserId);
+      setConsoleToast(`${targetUserId} のBANを解除しました`);
+    } catch (err) {
+      setConsoleToast(err instanceof Error ? err.message : 'BAN解除に失敗しました');
+    } finally {
+      setUnbanningId(null);
+    }
+  };
+
+  const handleModerationUpdate = async (settings: { isLocked?: boolean; slowModeSec?: number }) => {
+    if (!onUpdateRoomModeration || !activeRoom) return;
+    setIsUpdatingModeration(true);
+    try {
+      await onUpdateRoomModeration(settings);
+      setConsoleToast('ルーム制限設定を更新しました');
+    } catch (err) {
+      setConsoleToast(err instanceof Error ? err.message : '設定変更に失敗しました');
+    } finally {
+      setIsUpdatingModeration(false);
+    }
+  };
+
   const handleExportAuditJson = () => {
     const payload = {
       exportedAt: new Date().toISOString(),
       ownerUserId: profile.userId,
       ownerNickname: profile.nickname,
       discoveredUsers,
+      activeBans: allBans,
       rooms: rooms.map((r) => ({
         roomId: r.roomId,
         type: r.type,
         name: r.name,
         memberIds: r.memberIds,
+        isLocked: Boolean(r.isLocked),
+        slowModeSec: r.slowModeSec ?? 0,
         lastMessageAtMs: r.lastMessageAtMs,
       })),
       activeRoomId: activeRoom?.roomId ?? null,
+      activeRoomParticipants: roomParticipants.map((u) => ({
+        userId: u.userId,
+        nickname: u.nickname,
+        isOnlineInRoom: Boolean(u.isOnlineInRoom),
+      })),
       activeRoomMessagesCount: activeRoomMessages.length,
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], {
@@ -234,37 +432,48 @@ export function OwnerConsoleModal({
     setConsoleToast('ユーザー＆ルーム一覧(JSON)を保存しました');
   };
 
-  const renderUserCard = (u: DiscoveredUserEntry) => {
+  const renderUserCard = (u: DiscoveredUserEntry, context: 'room' | 'global' = 'global') => {
     const isSelf = u.userId === profile.userId;
     const isFriend = friends.some((f) => f.friendId === u.userId);
+    const activeBan = activeBanMap.get(u.userId);
     const sourceBadge =
       u.source === 'self'
         ? 'あなた'
-        : u.source === 'friend'
-          ? '友達'
-          : u.source === 'ai'
-            ? 'AI'
-            : u.source === 'message'
-              ? 'トーク履歴'
-              : u.source === 'recent'
-                ? '履歴アカウント'
-                : 'ルームメンバー';
+        : u.isOnlineInRoom || u.source === 'presence'
+          ? '入室中'
+          : u.source === 'friend'
+            ? '友達'
+            : u.source === 'ai'
+              ? 'AI'
+              : u.source === 'message'
+                ? '発言/既読'
+                : u.source === 'recent'
+                  ? '履歴アカウント'
+                  : 'ルームメンバー';
 
     return (
       <div
-        key={u.userId}
-        data-testid={`owner-user-row-${u.userId}`}
+        key={`${context}-${u.userId}`}
+        data-testid={`owner-${context}-user-row-${u.userId}`}
         className="p-3 rounded-2xl border border-slate-200 bg-white hover:border-amber-300/80 transition-colors space-y-2"
       >
         <div className="flex items-center gap-3">
-          <Avatar
-            name={u.nickname}
-            userId={u.userId}
-            avatarUrl={u.avatarUrl}
-            size="md"
-            isOwner={u.isOwner}
-            ownerStyle={u.ownerStyle}
-          />
+          <div className="relative shrink-0">
+            <Avatar
+              name={u.nickname}
+              userId={u.userId}
+              avatarUrl={u.avatarUrl}
+              size="md"
+              isOwner={u.isOwner}
+              ownerStyle={u.ownerStyle}
+            />
+            {u.isOnlineInRoom && (
+              <span
+                title="現在この部屋に入室中"
+                className="absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full bg-emerald-500 border-2 border-white"
+              />
+            )}
+          </div>
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5 flex-wrap">
               <OwnerName
@@ -275,9 +484,20 @@ export function OwnerConsoleModal({
                 compactBadge
                 className="text-sm font-bold text-slate-900"
               />
-              <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
+              <span
+                className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                  u.isOnlineInRoom
+                    ? 'bg-emerald-100 text-emerald-800'
+                    : 'bg-slate-100 text-slate-600'
+                }`}
+              >
                 {sourceBadge}
               </span>
+              {activeBan && (
+                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-red-100 text-red-700">
+                  BAN中 ({formatBanRemaining(activeBan, nowMs)})
+                </span>
+              )}
             </div>
             <div className="mt-1 flex items-center gap-1.5 flex-wrap">
               <code className="text-[11px] font-mono font-semibold text-amber-900 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded break-all">
@@ -305,17 +525,17 @@ export function OwnerConsoleModal({
         </div>
 
         {!isSelf && u.userId.startsWith('u_') && (
-          <div className="flex items-center gap-2 pt-1 border-t border-slate-100">
+          <div className="flex flex-wrap items-center gap-1.5 pt-1.5 border-t border-slate-100">
             <button
               type="button"
               onClick={() => {
                 onClose();
                 void onOpenDirectDm(u.userId, u.nickname);
               }}
-              className="flex-1 min-h-[34px] px-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer"
+              className="flex-1 min-w-[110px] min-h-[34px] px-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer"
             >
               <MessageCircle className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>直接DMを開く</span>
+              <span>直接DM</span>
             </button>
             {!isFriend && (
               <button
@@ -327,17 +547,45 @@ export function OwnerConsoleModal({
                       setConsoleToast(e instanceof Error ? e.message : '追加失敗')
                     );
                 }}
-                className="min-h-[34px] px-3 rounded-xl bg-[#06C755]/15 hover:bg-[#06C755]/25 text-[#059642] text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer"
+                className="min-h-[34px] px-2.5 rounded-xl bg-[#06C755]/15 hover:bg-[#06C755]/25 text-[#059642] text-[11px] font-semibold flex items-center justify-center gap-1 cursor-pointer"
               >
                 <UserPlus className="w-3.5 h-3.5" aria-hidden="true" />
                 <span>友達追加</span>
               </button>
+            )}
+            {onBanUser && (
+              activeBan && onUnbanUser ? (
+                <button
+                  type="button"
+                  onClick={() => void handleUnban(u.userId)}
+                  className="min-h-[34px] px-2.5 rounded-xl bg-emerald-100 hover:bg-emerald-200 text-emerald-800 text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer"
+                >
+                  <ShieldOff className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>BAN解除</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBanTargetId(u.userId);
+                    setTab('bans');
+                  }}
+                  className="min-h-[34px] px-2.5 rounded-xl bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer"
+                >
+                  <Ban className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>期間BAN</span>
+                </button>
+              )
             )}
           </div>
         )}
       </div>
     );
   };
+
+  const banCandidates = discoveredUsers.filter(
+    (u) => u.userId !== profile.userId && u.userId !== AI_FRIEND_USER_ID && u.userId.startsWith('u_')
+  );
 
   return (
     <div
@@ -395,11 +643,33 @@ export function OwnerConsoleModal({
         </header>
 
         {/* Tabs */}
-        <div className="shrink-0 bg-white border-b border-slate-200 px-3 pt-2 flex gap-1">
+        <div className="shrink-0 bg-white border-b border-slate-200 px-2 pt-2 flex gap-1 overflow-x-auto chat-scroll">
           {[
-            { id: 'users' as const, label: `ユーザー・u_ID (${discoveredUsers.length})`, icon: Users },
-            { id: 'rooms' as const, label: 'アナウンス・部屋管理', icon: Megaphone },
-            { id: 'style' as const, label: '豪華演出・権限設定', icon: Sparkles },
+            {
+              id: 'participants' as const,
+              label: `入室者 (${roomParticipants.length})`,
+              icon: UserCheck,
+            },
+            {
+              id: 'users' as const,
+              label: `全ID (${discoveredUsers.length})`,
+              icon: Users,
+            },
+            {
+              id: 'bans' as const,
+              label: `BAN (${activeBanMap.size})`,
+              icon: ShieldAlert,
+            },
+            {
+              id: 'rooms' as const,
+              label: '部屋・制限',
+              icon: Megaphone,
+            },
+            {
+              id: 'style' as const,
+              label: '豪華設定',
+              icon: Sparkles,
+            },
           ].map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
@@ -407,15 +677,16 @@ export function OwnerConsoleModal({
               <button
                 key={item.id}
                 type="button"
+                data-testid={`owner-tab-${item.id}`}
                 onClick={() => setTab(item.id)}
-                className={`flex-1 min-h-[40px] px-2 rounded-t-xl text-xs font-bold flex items-center justify-center gap-1.5 border-b-2 transition-colors cursor-pointer ${
+                className={`min-h-[40px] px-3 rounded-t-xl text-xs font-bold flex items-center justify-center gap-1.5 border-b-2 transition-colors cursor-pointer shrink-0 whitespace-nowrap ${
                   active
                     ? 'border-amber-500 text-amber-800 bg-amber-50/70'
                     : 'border-transparent text-slate-500 hover:text-slate-800'
                 }`}
               >
                 <Icon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                <span className="truncate">{item.label}</span>
+                <span>{item.label}</span>
               </button>
             );
           })}
@@ -429,6 +700,59 @@ export function OwnerConsoleModal({
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto chat-scroll p-4 space-y-4">
+          {tab === 'participants' && (
+            <div className="space-y-3">
+              {!activeRoom ? (
+                <div className="rounded-2xl bg-white border border-slate-200 p-6 text-center space-y-2">
+                  <Users className="w-8 h-8 text-slate-300 mx-auto" aria-hidden="true" />
+                  <p className="text-sm font-bold text-slate-800">
+                    トークルームが開かれていません
+                  </p>
+                  <p className="text-xs text-slate-500">
+                    トーク画面を開いた状態で確認すると、現在この部屋に入室している人・メンバー全員と u_... コードを一覧表示できます。
+                  </p>
+                </div>
+              ) : (
+                <>
+                  <div className="rounded-2xl bg-gradient-to-r from-amber-50 to-white border border-amber-200 p-3.5 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-xs font-extrabold text-amber-900 truncate">
+                        「{activeRoom.name}」の入室者 &amp; コード一覧
+                      </p>
+                      <p className="text-[11px] text-slate-600 mt-0.5">
+                        現在オンライン:{' '}
+                        <span className="font-bold text-emerald-700 tabular-nums">
+                          {roomParticipants.filter((u) => u.isOnlineInRoom).length}人
+                        </span>{' '}
+                        ／ 合計検出:{' '}
+                        <span className="font-bold text-slate-800 tabular-nums">
+                          {roomParticipants.length}人
+                        </span>
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopy(activeRoom.roomId)}
+                      className="px-2.5 py-1.5 rounded-lg bg-white border border-amber-200 text-[10px] font-mono text-slate-700 hover:bg-amber-50 cursor-pointer shrink-0"
+                    >
+                      roomIdコピー
+                    </button>
+                  </div>
+
+                  {roomParticipants.length === 0 ? (
+                    <div className="rounded-2xl bg-white border border-slate-200 p-6 text-center text-xs text-slate-500">
+                      この部屋の入室者情報がまだありません
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      {roomParticipants.map((u) => renderUserCard(u, 'room'))}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+
           {tab === 'users' && (
             <>
               {/* Direct u_... Firestore Lookup */}
@@ -438,7 +762,7 @@ export function OwnerConsoleModal({
               >
                 <p className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
                   <ShieldCheck className="w-4 h-4 text-amber-600" aria-hidden="true" />
-                  <span>任意の u_... ID を直接照会・DM</span>
+                  <span>任意の u_... ID を直接照会・DM・BAN</span>
                 </p>
                 <div className="flex gap-2">
                   <input
@@ -503,13 +827,268 @@ export function OwnerConsoleModal({
               </div>
 
               <div className="space-y-2.5">
-                {filteredUsers.map((u) => renderUserCard(u))}
+                {filteredUsers.map((u) => renderUserCard(u, 'global'))}
               </div>
             </>
           )}
 
+          {tab === 'bans' && (
+            <div className="space-y-4">
+              <form
+                onSubmit={(e) => void handleSubmitBan(e)}
+                className="rounded-2xl bg-white border border-red-200 p-4 space-y-3 shadow-xs"
+              >
+                <div className="flex items-center gap-2">
+                  <Ban className="w-4 h-4 text-red-600 shrink-0" aria-hidden="true" />
+                  <h3 className="text-xs font-extrabold text-slate-900">
+                    一定期間BAN（発言・投稿の全体利用制限）
+                  </h3>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="ban-target-id"
+                    className="block text-[11px] font-bold text-slate-700 mb-1"
+                  >
+                    対象ユーザーの u_... コード
+                  </label>
+                  <input
+                    id="ban-target-id"
+                    type="text"
+                    value={banTargetId}
+                    onChange={(e) => setBanTargetId(e.target.value)}
+                    placeholder="u_..."
+                    className="w-full min-h-[40px] rounded-xl border border-slate-300 bg-slate-50 px-3 text-xs font-mono text-slate-900 focus:border-red-500 focus:bg-white focus:outline-none"
+                  />
+                  {banCandidates.length > 0 && (
+                    <div className="mt-2 flex flex-wrap gap-1.5">
+                      {banCandidates.slice(0, 8).map((c) => (
+                        <button
+                          key={c.userId}
+                          type="button"
+                          onClick={() => setBanTargetId(c.userId)}
+                          className={`px-2 py-1 rounded-lg text-[10px] font-semibold border cursor-pointer transition-colors ${
+                            banTargetId === c.userId
+                              ? 'bg-red-600 text-white border-red-600'
+                              : 'bg-slate-50 hover:bg-red-50 text-slate-700 border-slate-200'
+                          }`}
+                        >
+                          {c.nickname} ({c.userId.slice(0, 10)}...)
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div>
+                  <p className="text-[11px] font-bold text-slate-700 mb-1.5">BAN期間を選択</p>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {BAN_DURATION_OPTIONS.map((opt) => {
+                      const active = banDurationId === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setBanDurationId(opt.id)}
+                          className={`min-h-[36px] px-2 rounded-xl text-xs font-bold border transition-colors cursor-pointer ${
+                            active
+                              ? 'bg-red-600 text-white border-red-600 shadow-xs'
+                              : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="ban-reason-input"
+                    className="block text-[11px] font-bold text-slate-700 mb-1"
+                  >
+                    理由メモ（任意・対象者に表示）
+                  </label>
+                  <input
+                    id="ban-reason-input"
+                    type="text"
+                    value={banReason}
+                    onChange={(e) => setBanReason(e.target.value)}
+                    maxLength={120}
+                    placeholder="例: スパム・連投のため一時制限"
+                    className="w-full min-h-[38px] rounded-xl border border-slate-300 bg-slate-50 px-3 text-xs text-slate-900 focus:border-red-500 focus:bg-white focus:outline-none"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={!onBanUser || !banTargetId.trim() || isSubmittingBan}
+                  className="w-full min-h-[42px] rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-xs font-extrabold cursor-pointer flex items-center justify-center gap-1.5"
+                >
+                  <Ban className="w-4 h-4" aria-hidden="true" />
+                  <span>{isSubmittingBan ? '適用中...' : 'この期間でBANを実行'}</span>
+                </button>
+              </form>
+
+              {/* Active / Recent BANs List */}
+              <div className="space-y-2">
+                <p className="text-xs font-bold text-slate-700">
+                  現在のBANリスト ({allBans.length}件)
+                </p>
+                {allBans.length === 0 ? (
+                  <div className="rounded-2xl bg-white border border-slate-200 p-5 text-center text-xs text-slate-500">
+                    現在BANされているユーザーはいません
+                  </div>
+                ) : (
+                  allBans.map((b) => {
+                    const resolved =
+                      discoveredUsers.find((u) => u.userId === b.userId) ??
+                      fetchedProfiles[b.userId];
+                    const active = isUserBanActive(b, nowMs);
+                    return (
+                      <div
+                        key={b.userId}
+                        className={`rounded-2xl border p-3.5 flex items-center justify-between gap-3 ${
+                          active ? 'bg-red-50/70 border-red-200' : 'bg-white border-slate-200 opacity-75'
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="text-xs font-bold text-slate-900">
+                              {resolved?.nickname || b.userId}
+                            </span>
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                active ? 'bg-red-600 text-white' : 'bg-slate-200 text-slate-600'
+                              }`}
+                            >
+                              {active ? formatBanRemaining(b, nowMs) : '期限終了'}
+                            </span>
+                            <span className="text-[10px] text-slate-500">
+                              ({b.durationLabel})
+                            </span>
+                          </div>
+                          <code className="block text-[10px] font-mono text-slate-700 break-all">
+                            {b.userId}
+                          </code>
+                          {b.reason && (
+                            <p className="text-[11px] text-red-700 font-medium">
+                              理由: {b.reason}
+                            </p>
+                          )}
+                        </div>
+                        {onUnbanUser && (
+                          <button
+                            type="button"
+                            disabled={unbanningId === b.userId}
+                            onClick={() => void handleUnban(b.userId)}
+                            className="min-h-[34px] px-3 rounded-xl bg-white hover:bg-emerald-50 border border-slate-300 text-slate-800 text-[11px] font-bold flex items-center gap-1 shrink-0 cursor-pointer"
+                          >
+                            <ShieldOff className="w-3.5 h-3.5 text-emerald-600" aria-hidden="true" />
+                            <span>{unbanningId === b.userId ? '解除中' : '解除'}</span>
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          )}
+
           {tab === 'rooms' && (
             <div className="space-y-4">
+              {/* Room Lock & Slow Mode Moderation Controls */}
+              <div className="rounded-2xl bg-white border border-amber-200 p-4 space-y-3 shadow-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-xs font-extrabold text-slate-900 flex items-center gap-1.5">
+                    <Lock className="w-4 h-4 text-amber-600" aria-hidden="true" />
+                    <span>ルーム制限設定（ロック・低速モード）</span>
+                  </p>
+                  <span className="text-[11px] font-semibold text-slate-500 truncate max-w-[160px]">
+                    {activeRoom ? activeRoom.name : '部屋未選択'}
+                  </span>
+                </div>
+
+                {!activeRoom ? (
+                  <p className="text-xs text-slate-500">
+                    先にトークルームを開くと、この部屋の発言ロックと低速モードを設定できます。
+                  </p>
+                ) : (
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-50 border border-slate-200">
+                      <div className="flex items-center gap-2 min-w-0">
+                        {activeRoomMeta?.isLocked ? (
+                          <Lock className="w-4 h-4 text-red-600 shrink-0" aria-hidden="true" />
+                        ) : (
+                          <Unlock className="w-4 h-4 text-emerald-600 shrink-0" aria-hidden="true" />
+                        )}
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold text-slate-900">
+                            発言ロック（閲覧専用モード）
+                          </p>
+                          <p className="text-[11px] text-slate-500">
+                            ONにするとオーナー以外の送信を一時停止できます
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        disabled={isUpdatingModeration}
+                        aria-checked={Boolean(activeRoomMeta?.isLocked)}
+                        aria-label="ルーム発言ロックを切り替え"
+                        onClick={() =>
+                          void handleModerationUpdate({
+                            isLocked: !activeRoomMeta?.isLocked,
+                          })
+                        }
+                        className={`w-11 h-6 rounded-full p-0.5 transition-colors cursor-pointer shrink-0 ${
+                          activeRoomMeta?.isLocked ? 'bg-red-500' : 'bg-slate-300'
+                        }`}
+                      >
+                        <span
+                          className={`block w-5 h-5 rounded-full bg-white shadow-xs transition-transform ${
+                            activeRoomMeta?.isLocked ? 'translate-x-5' : 'translate-x-0'
+                          }`}
+                        />
+                      </button>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <p className="text-[11px] font-bold text-slate-700 flex items-center gap-1">
+                        <Clock className="w-3.5 h-3.5 text-amber-600" aria-hidden="true" />
+                        <span>低速モード（一般ユーザーの連投間隔制限）</span>
+                      </p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {SLOW_MODE_OPTIONS.map((opt) => {
+                          const currentSlow = activeRoomMeta?.slowModeSec ?? 0;
+                          const selected = currentSlow === opt.seconds;
+                          return (
+                            <button
+                              key={opt.seconds}
+                              type="button"
+                              disabled={isUpdatingModeration}
+                              onClick={() =>
+                                void handleModerationUpdate({ slowModeSec: opt.seconds })
+                              }
+                              className={`min-h-[34px] px-3 rounded-xl text-xs font-bold border transition-colors cursor-pointer ${
+                                selected
+                                  ? 'bg-amber-500 text-slate-950 border-amber-500'
+                                  : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+
               {/* Official Owner Broadcast in Active Room */}
               <form
                 onSubmit={(e) => void handleBroadcastSubmit(e)}
@@ -605,7 +1184,19 @@ export function OwnerConsoleModal({
                   >
                     <div className="flex items-center justify-between gap-2">
                       <div className="min-w-0">
-                        <p className="text-sm font-bold text-slate-900 truncate">{r.name}</p>
+                        <div className="flex items-center gap-1.5">
+                          <p className="text-sm font-bold text-slate-900 truncate">{r.name}</p>
+                          {r.isLocked && (
+                            <span className="px-1.5 py-0.5 rounded bg-red-100 text-red-700 text-[9px] font-bold">
+                              ロック中
+                            </span>
+                          )}
+                          {(r.slowModeSec ?? 0) > 0 && (
+                            <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[9px] font-bold">
+                              低速{r.slowModeSec}s
+                            </span>
+                          )}
+                        </div>
                         <code className="text-[10px] font-mono text-slate-500 break-all">
                           roomId: {r.roomId} ({r.type})
                         </code>
@@ -771,7 +1362,7 @@ export function OwnerConsoleModal({
                   </button>
                 </div>
                 <div className="flex flex-wrap gap-1.5 pt-1">
-                  {['OWNER', 'オーナー', 'VIP', '開発者', 'ADMIN'].map((preset) => (
+                  {['OWNER', 'オーナー', '管理人', '開発者', 'ADMIN'].map((preset) => (
                     <button
                       key={preset}
                       type="button"

@@ -44,6 +44,7 @@ import {
   type OwnerPreferences,
   type OwnerStyleId,
   type RecentAccount,
+  type VipPreferences,
 } from '../utils/chatLogic';
 import {
   fetchVapidStatus,
@@ -67,6 +68,7 @@ interface SettingsTabProps {
   stealthMode: boolean;
   preferences: ChatPreferences;
   ownerPrefs: OwnerPreferences;
+  vipPrefs: VipPreferences;
   onUpdateProfile: (next: ChatUserProfile) => Promise<void>;
   onRestoreAccount: (transferId: string) => Promise<void>;
   onCreateNewAccount: (nickname: string) => Promise<void>;
@@ -76,6 +78,9 @@ interface SettingsTabProps {
   onRevokeOwner: () => Promise<void>;
   onUpdateOwnerPrefs: (next: OwnerPreferences) => Promise<void>;
   onOpenOwnerConsole: () => void;
+  onUnlockVip: (password: string) => Promise<boolean>;
+  onRevokeVip: () => void;
+  onUpdateVipPrefs: (next: VipPreferences) => void;
   onTriggerTestInAppBanner?: () => void;
   unreadTalkCount?: number;
 }
@@ -85,6 +90,7 @@ export function SettingsTab({
   stealthMode,
   preferences,
   ownerPrefs,
+  vipPrefs,
   onUpdateProfile,
   onRestoreAccount,
   onCreateNewAccount,
@@ -94,6 +100,9 @@ export function SettingsTab({
   onRevokeOwner,
   onUpdateOwnerPrefs,
   onOpenOwnerConsole,
+  onUnlockVip,
+  onRevokeVip,
+  onUpdateVipPrefs,
   onTriggerTestInAppBanner,
   unreadTalkCount = 0,
 }: SettingsTabProps) {
@@ -129,6 +138,10 @@ export function SettingsTab({
   const [ownerTitleDraft, setOwnerTitleDraft] = useState(
     ownerPrefs.ownerTitle || DEFAULT_OWNER_TITLE
   );
+
+  const [vipPasswordInput, setVipPasswordInput] = useState('');
+  const [showVipPassword, setShowVipPassword] = useState(false);
+  const [isUnlockingVip, setIsUnlockingVip] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -1154,6 +1167,153 @@ export function SettingsTab({
                   </button>
                 </div>
               </form>
+            </div>
+          )}
+        </section>
+
+        {/* VIP Authentication (Code Viewer Only — strictly separated from Owner) */}
+        <section
+          data-testid="vip-settings-section"
+          className="pt-4 border-t border-slate-100 space-y-3"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <Eye className="w-4 h-4 text-sky-600 shrink-0" aria-hidden="true" />
+              <h2 className="text-sm font-bold text-slate-900">
+                VIP認証（相手のコード閲覧専用）
+              </h2>
+            </div>
+            {vipPrefs.isVip && (
+              <span className="px-2 py-0.5 rounded-md bg-sky-100 text-sky-800 border border-sky-200 text-[10px] font-extrabold shrink-0">
+                VIP 有効
+              </span>
+            )}
+          </div>
+
+          {!vipPrefs.isVip ? (
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!vipPasswordInput.trim()) {
+                  setFeedback({ type: 'err', text: 'VIPパスワードを入力してください' });
+                  return;
+                }
+                setIsUnlockingVip(true);
+                setFeedback(null);
+                try {
+                  const ok = await onUnlockVip(vipPasswordInput);
+                  if (ok) {
+                    setVipPasswordInput('');
+                    setFeedback({
+                      type: 'ok',
+                      text: 'VIPモードを有効化しました！相手の u_... コードを閲覧できます',
+                    });
+                  } else {
+                    setFeedback({ type: 'err', text: 'VIPパスワードが正しくありません' });
+                  }
+                } finally {
+                  setIsUnlockingVip(false);
+                }
+              }}
+              className="rounded-2xl bg-slate-50 border border-slate-200 p-3.5 space-y-2.5"
+            >
+              <p className="text-xs text-slate-600 leading-relaxed">
+                VIPパスワードを入力すると、相手の <code className="font-mono text-sky-700">u_...</code> コード（ユーザーID）を閲覧できるようになります。※オーナー装飾や管理・BAN機能は付与されません。
+              </p>
+              <label
+                htmlFor="vip-password-input"
+                className="block text-[11px] font-semibold text-slate-700"
+              >
+                VIPパスワード
+              </label>
+              <div className="flex gap-2">
+                <div className="relative flex-1 min-w-0 flex items-center">
+                  <KeyRound
+                    className="w-3.5 h-3.5 text-slate-400 absolute left-3 pointer-events-none"
+                    aria-hidden="true"
+                  />
+                  <input
+                    id="vip-password-input"
+                    type={showVipPassword ? 'text' : 'password'}
+                    value={vipPasswordInput}
+                    onChange={(e) => setVipPasswordInput(e.target.value)}
+                    placeholder="VIPパスワードを入力"
+                    aria-label="VIPパスワード"
+                    autoComplete="off"
+                    className="w-full min-h-[40px] rounded-xl border border-slate-300 bg-white pl-8 pr-9 text-sm text-slate-900 focus:border-sky-500 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowVipPassword((prev) => !prev)}
+                    aria-label={showVipPassword ? 'VIPパスワードを隠す' : 'VIPパスワードを表示'}
+                    className="absolute right-2 w-7 h-7 rounded-lg flex items-center justify-center text-slate-400 hover:text-slate-700 cursor-pointer"
+                  >
+                    {showVipPassword ? (
+                      <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
+                    ) : (
+                      <Eye className="w-3.5 h-3.5" aria-hidden="true" />
+                    )}
+                  </button>
+                </div>
+                <button
+                  type="submit"
+                  disabled={isUnlockingVip}
+                  className="min-h-[40px] px-4 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:opacity-50 text-white text-xs font-extrabold cursor-pointer shrink-0 shadow-xs"
+                >
+                  {isUnlockingVip ? '確認中...' : 'VIP認証'}
+                </button>
+              </div>
+            </form>
+          ) : (
+            <div className="rounded-2xl bg-sky-50 border border-sky-200 p-3.5 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Eye className="w-4 h-4 text-sky-700 shrink-0" aria-hidden="true" />
+                  <span className="text-xs font-extrabold text-sky-950">
+                    VIPコード閲覧モード有効（ID閲覧のみ）
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={onRevokeVip}
+                  className="min-h-[28px] px-2.5 rounded-lg bg-white hover:bg-sky-100 border border-sky-200 text-[11px] font-semibold text-sky-900 flex items-center gap-1 cursor-pointer shrink-0"
+                >
+                  <LogOut className="w-3 h-3" aria-hidden="true" />
+                  <span>解除</span>
+                </button>
+              </div>
+
+              <div className="flex items-center justify-between gap-3 pt-2 border-t border-sky-200/70">
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-slate-900">
+                    一覧・トーク上に相手の u_... コードを常時表示
+                  </p>
+                  <p className="text-[11px] text-slate-500">
+                    OFF時はメッセージやプロフィールをタップした時のみ確認できます
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={vipPrefs.showInlineUserIds}
+                  aria-label="VIPコード常時表示を切り替え"
+                  onClick={() =>
+                    onUpdateVipPrefs({
+                      ...vipPrefs,
+                      showInlineUserIds: !vipPrefs.showInlineUserIds,
+                    })
+                  }
+                  className={`w-11 h-6 rounded-full p-0.5 transition-colors cursor-pointer shrink-0 ${
+                    vipPrefs.showInlineUserIds ? 'bg-sky-600' : 'bg-slate-300'
+                  }`}
+                >
+                  <span
+                    className={`block w-5 h-5 rounded-full bg-white shadow-xs transition-transform ${
+                      vipPrefs.showInlineUserIds ? 'translate-x-5' : 'translate-x-0'
+                    }`}
+                  />
+                </button>
+              </div>
             </div>
           )}
         </section>

@@ -6,9 +6,11 @@ import {
   Eye,
   EyeOff,
   LayoutGrid,
+  Lock,
   Phone,
   Search,
   Share2,
+  Users,
   Video,
 } from 'lucide-react';
 import type { OwnerStyleId } from '../utils/chatLogic';
@@ -25,11 +27,16 @@ interface ChatHeaderProps {
   openPollCount?: number;
   headerClass?: string;
   viewerIsOwner?: boolean;
+  canViewUserIds?: boolean;
+  roomParticipantCount?: number;
+  isRoomLocked?: boolean;
+  slowModeSec?: number;
   dmPeerId?: string | null;
   dmPeerIsOwner?: boolean;
   dmPeerOwnerStyle?: OwnerStyleId;
   dmPeerOwnerTitle?: string;
   onOpenOwnerConsole?: () => void;
+  onOpenRoomParticipants?: () => void;
   onBack: () => void;
   onToggleSearch: () => void;
   onStartAudioCall: () => void;
@@ -50,11 +57,16 @@ export function ChatHeader({
   openPollCount = 0,
   headerClass = 'bg-[#52709E]',
   viewerIsOwner = false,
+  canViewUserIds,
+  roomParticipantCount = 0,
+  isRoomLocked = false,
+  slowModeSec = 0,
   dmPeerId = null,
   dmPeerIsOwner = false,
   dmPeerOwnerStyle,
   dmPeerOwnerTitle,
   onOpenOwnerConsole,
+  onOpenRoomParticipants,
   onBack,
   onToggleSearch,
   onStartAudioCall,
@@ -95,21 +107,55 @@ export function ChatHeader({
                 aria-label="通知消音中"
               />
             )}
+            {isRoomLocked && (
+              <Lock
+                className="w-3.5 h-3.5 text-amber-200 shrink-0"
+                aria-label="発言ロック中"
+              />
+            )}
           </div>
           {typingNames.length > 0 ? (
             <p className="text-[11px] text-[#E2E8F0] truncate leading-tight">
               {typingNames[0]}が入力中...
             </p>
-          ) : viewerIsOwner && dmPeerId ? (
-            <div className="mt-0.5 flex items-center">
+          ) : (canViewUserIds ?? viewerIsOwner) && dmPeerId ? (
+            <div className="mt-0.5 flex items-center gap-1.5">
               <OwnerIdChip userId={dmPeerId} onDarkBg compact />
+              {slowModeSec > 0 && (
+                <span className="text-[10px] text-amber-100/90 font-semibold whitespace-nowrap">
+                  低速{slowModeSec}s
+                </span>
+              )}
             </div>
+          ) : isRoomLocked || slowModeSec > 0 ? (
+            <p className="text-[10px] text-amber-100/90 truncate leading-tight">
+              {isRoomLocked ? '閲覧専用（発言ロック中）' : ''}
+              {isRoomLocked && slowModeSec > 0 ? ' ・ ' : ''}
+              {slowModeSec > 0 ? `低速モード ${slowModeSec}秒` : ''}
+            </p>
           ) : null}
         </div>
       </div>
 
       {/* Right Action Controls */}
       <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
+        {viewerIsOwner && onOpenRoomParticipants && (
+          <button
+            type="button"
+            onClick={onOpenRoomParticipants}
+            data-testid="open-room-participants-btn"
+            aria-label="このルームの入室者とコード一覧を見る"
+            title="入室者・コード一覧"
+            className="min-h-[30px] sm:min-h-[34px] px-2 rounded-full bg-amber-400/25 hover:bg-amber-400/35 border border-amber-300/60 text-amber-100 text-[11px] font-bold flex items-center gap-1 transition-colors shrink-0 cursor-pointer"
+          >
+            <Users className="w-3.5 h-3.5" aria-hidden="true" />
+            <span className="hidden sm:inline">入室者</span>
+            {roomParticipantCount > 0 && (
+              <span className="tabular-nums">{roomParticipantCount}</span>
+            )}
+          </button>
+        )}
+
         {viewerIsOwner && onOpenOwnerConsole && (
           <button
             type="button"

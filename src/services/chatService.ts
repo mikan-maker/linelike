@@ -16,20 +16,32 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import { deleteObject, getDownloadURL, ref, uploadBytes } from 'firebase/storage';
-import { db, handleFirestoreError, OperationType, storage } from '../firebase';
+import {
+  db,
+  handleFirestoreError,
+  isCustomFirebaseConfig,
+  OperationType,
+  storage,
+} from '../firebase';
 import {
   AI_FRIEND_USER_ID,
+  CURRENT_OWNER_EPOCH,
   DEFAULT_OWNER_STYLE,
   DEFAULT_OWNER_TITLE,
   DEFAULT_ROOM_NAME,
   deriveDmRoomId,
+  formatBanRemaining,
   generateRandomId,
   getMessagePreviewText,
+  isEffectiveOwner,
   isKeepMemoRoom,
+  isUserBanActive,
   isValidEntityId,
   isValidOwnerStyle,
   MAX_MESSAGE_TEXT_LENGTH,
   MAX_READ_BY_COUNT,
+  parseCustomStickerKeywords,
+  sanitizeCustomStickerLabel,
   sanitizeNickname,
   sanitizeOwnerTitle,
   sanitizeRoomName,
@@ -40,12 +52,15 @@ import {
   toggleReactionMap,
   type ChatMessage,
   type ChatUserProfile,
+  type CustomStickerEntry,
   type FriendEntry,
   type ReplyRef,
   type RoomNote,
   type RoomPoll,
+  type RoomPresenceEntry,
   type RoomSummary,
   type ScheduledMessage,
+  type UserBanRecord,
 } from '../utils/chatLogic';
 import {
   sendPushToSubscriptions,
@@ -64,22 +79,26 @@ function toMillis(val: unknown): number {
 }
 
 function buildOwnerProfileFields(profile: ChatUserProfile) {
+  const effectiveOwner = isEffectiveOwner(profile.isOwner, profile.ownerEpoch);
   return {
-    isOwner: Boolean(profile.isOwner),
+    isOwner: effectiveOwner,
     ownerStyle: isValidOwnerStyle(profile.ownerStyle) ? profile.ownerStyle : DEFAULT_OWNER_STYLE,
     ownerTitle:
       sanitizeOwnerTitle(profile.ownerTitle || DEFAULT_OWNER_TITLE) || DEFAULT_OWNER_TITLE,
+    ownerEpoch: CURRENT_OWNER_EPOCH,
   };
 }
 
 function buildOwnerSenderFields(profile: ChatUserProfile) {
+  const effectiveOwner = isEffectiveOwner(profile.isOwner, profile.ownerEpoch);
   return {
-    senderIsOwner: Boolean(profile.isOwner),
+    senderIsOwner: effectiveOwner,
     senderOwnerStyle: isValidOwnerStyle(profile.ownerStyle)
       ? profile.ownerStyle
       : DEFAULT_OWNER_STYLE,
     senderOwnerTitle:
       sanitizeOwnerTitle(profile.ownerTitle || DEFAULT_OWNER_TITLE) || DEFAULT_OWNER_TITLE,
+    senderOwnerEpoch: CURRENT_OWNER_EPOCH,
   };
 }
 
@@ -120,17 +139,19 @@ export async function fetchUserProfileById(userId: string): Promise<ChatUserProf
     const snap = await getDoc(doc(db, 'users', cleanId));
     if (!snap.exists()) return null;
     const data = snap.data();
+    const effectiveOwner = isEffectiveOwner(data.isOwner, data.ownerEpoch);
     return {
       userId: typeof data.userId === 'string' ? data.userId : cleanId,
       nickname: typeof data.nickname === 'string' ? data.nickname : 'ゲスト',
       statusMessage: typeof data.statusMessage === 'string' ? data.statusMessage : '',
       avatarUrl: typeof data.avatarUrl === 'string' ? data.avatarUrl : '',
-      isOwner: data.isOwner === true,
+      isOwner: effectiveOwner,
       ownerStyle: isValidOwnerStyle(data.ownerStyle) ? data.ownerStyle : DEFAULT_OWNER_STYLE,
       ownerTitle:
         typeof data.ownerTitle === 'string' && data.ownerTitle.trim()
           ? sanitizeOwnerTitle(data.ownerTitle)
           : DEFAULT_OWNER_TITLE,
+      ownerEpoch: effectiveOwner ? CURRENT_OWNER_EPOCH : undefined,
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, path);
@@ -293,18 +314,20 @@ export function subscribeToFriends(
     (snapshot) => {
       const list: FriendEntry[] = snapshot.docs.map((d) => {
         const data = d.data();
+        const effectiveOwner = isEffectiveOwner(data.isOwner, data.ownerEpoch);
         return {
           friendId: typeof data.friendId === 'string' ? data.friendId : d.id,
           ownerId: typeof data.ownerId === 'string' ? data.ownerId : userId,
           nickname: typeof data.nickname === 'string' ? data.nickname : '友達',
           statusMessage: typeof data.statusMessage === 'string' ? data.statusMessage : '',
           avatarUrl: typeof data.avatarUrl === 'string' ? data.avatarUrl : '',
-          isOwner: data.isOwner === true,
+          isOwner: effectiveOwner,
           ownerStyle: isValidOwnerStyle(data.ownerStyle) ? data.ownerStyle : DEFAULT_OWNER_STYLE,
           ownerTitle:
             typeof data.ownerTitle === 'string' && data.ownerTitle.trim()
               ? sanitizeOwnerTitle(data.ownerTitle)
               : DEFAULT_OWNER_TITLE,
+          ownerEpoch: effectiveOwner ? CURRENT_OWNER_EPOCH : undefined,
           roomId: typeof data.roomId === 'string' ? data.roomId : '',
           addedAtMs: toMillis(data.addedAt),
         };
@@ -444,6 +467,12 @@ function parseRoomDoc(id: string, data: Record<string, unknown>): RoomSummary {
     pinnedPreview: typeof data.pinnedPreview === 'string' ? data.pinnedPreview : '',
     pinnedSenderName: typeof data.pinnedSenderName === 'string' ? data.pinnedSenderName : '',
     isPinned: data.isPinned === true,
+    isLocked: data.isLocked === true,
+    slowModeSec:
+      typeof data.slowModeSec === 'number' && Number.isFinite(data.slowModeSec)
+        ? data.slowModeSec
+        : 0,
+    lockedBy: typeof data.lockedBy === 'string' ? data.lockedBy : '',
   };
 }
 
@@ -505,74 +534,88 @@ export async function createGroupRoom(
   };
 }
 
-export async function ensureRoomExists(
+const inFlightEnsureRoom = new Map<string, Promise<void>>();
+
+export function ensureRoomExists(
   roomDocId: string,
   roomName: string,
   type: 'passphrase' | 'dm' | 'group' = 'passphrase',
   memberIds: string[] = []
 ): Promise<void> {
-  const path = `rooms/${roomDocId}`;
-  const roomRef = doc(db, 'rooms', roomDocId);
-  try {
-    const snap = await getDoc(roomRef);
-    const cleanName = sanitizeRoomName(roomName) || DEFAULT_ROOM_NAME;
-    const { nextMemberIds: initialMembers } = mergeRoomParticipantIds(
-      [],
-      memberIds,
-      isValidEntityId,
-      type === 'passphrase' ? [AI_FRIEND_USER_ID] : []
-    );
+  const existingPromise = inFlightEnsureRoom.get(roomDocId);
+  if (existingPromise) {
+    return existingPromise;
+  }
 
-    if (!snap.exists()) {
-      await setDoc(roomRef, {
-        roomId: roomDocId,
-        type,
-        name: cleanName,
-        memberIds: initialMembers,
-        lastMessageText: '',
-        lastMessageAtMs: 0,
-        lastSenderId: '',
-        pinnedMessageId: '',
-        pinnedPreview: '',
-        pinnedSenderName: '',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } else if (memberIds.length > 0) {
-      const snapData = snap.data();
-      const existingType =
-        snapData.type === 'dm' || snapData.type === 'group' ? snapData.type : 'passphrase';
-      const existingMembers = Array.isArray(snapData.memberIds)
-        ? snapData.memberIds.filter((v): v is string => typeof v === 'string')
-        : [];
-      const { nextMemberIds, changed } = mergeRoomParticipantIds(
-        existingMembers,
+  const run = (async () => {
+    const path = `rooms/${roomDocId}`;
+    const roomRef = doc(db, 'rooms', roomDocId);
+    try {
+      const snap = await getDoc(roomRef);
+      const cleanName = sanitizeRoomName(roomName) || DEFAULT_ROOM_NAME;
+      const { nextMemberIds: initialMembers } = mergeRoomParticipantIds(
+        [],
         memberIds,
         isValidEntityId,
-        existingType === 'passphrase' ? [AI_FRIEND_USER_ID] : []
+        type === 'passphrase' ? [AI_FRIEND_USER_ID] : []
       );
-      if (changed && (existingType === 'passphrase' || existingMembers.length < 2)) {
-        await updateDoc(roomRef, {
-          memberIds: nextMemberIds,
+
+      if (!snap.exists()) {
+        await setDoc(roomRef, {
+          roomId: roomDocId,
+          type,
+          name: cleanName,
+          memberIds: initialMembers,
+          lastMessageText: '',
+          lastMessageAtMs: 0,
+          lastSenderId: '',
+          pinnedMessageId: '',
+          pinnedPreview: '',
+          pinnedSenderName: '',
+          createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
+      } else if (memberIds.length > 0) {
+        const snapData = snap.data();
+        const existingType =
+          snapData.type === 'dm' || snapData.type === 'group' ? snapData.type : 'passphrase';
+        const existingMembers = Array.isArray(snapData.memberIds)
+          ? snapData.memberIds.filter((v): v is string => typeof v === 'string')
+          : [];
+        const { nextMemberIds, changed } = mergeRoomParticipantIds(
+          existingMembers,
+          memberIds,
+          isValidEntityId,
+          existingType === 'passphrase' ? [AI_FRIEND_USER_ID] : []
+        );
+        if (changed && (existingType === 'passphrase' || existingMembers.length < 2)) {
+          await updateDoc(roomRef, {
+            memberIds: nextMemberIds,
+            updatedAt: serverTimestamp(),
+          });
+        }
       }
+      if (type === 'dm' || type === 'group') {
+        await Promise.all(
+          initialMembers.slice(0, 30).map((memberId) =>
+            upsertUserRoomEntry(memberId, {
+              roomId: roomDocId,
+              type,
+              name: cleanName,
+              memberIds: initialMembers,
+            })
+          )
+        );
+      }
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, path);
     }
-    if (type === 'dm' || type === 'group') {
-      await Promise.all(
-        initialMembers.slice(0, 30).map((memberId) =>
-          upsertUserRoomEntry(memberId, {
-            roomId: roomDocId,
-            type,
-            name: cleanName,
-            memberIds: initialMembers,
-          })
-        )
-      );
-    }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
-  }
+  })().finally(() => {
+    inFlightEnsureRoom.delete(roomDocId);
+  });
+
+  inFlightEnsureRoom.set(roomDocId, run);
+  return run;
 }
 
 export function subscribeToRoom(
@@ -643,6 +686,7 @@ export function subscribeToRoomMessages(
             ? data.type
             : 'text';
 
+        const effectiveSenderOwner = isEffectiveOwner(data.senderIsOwner, data.senderOwnerEpoch);
         return {
           id: typeof data.id === 'string' ? data.id : d.id,
           roomId: typeof data.roomId === 'string' ? data.roomId : roomDocId,
@@ -650,7 +694,7 @@ export function subscribeToRoomMessages(
           senderName: typeof data.senderName === 'string' ? data.senderName : 'ゲスト',
           senderAvatarUrl:
             typeof data.senderAvatarUrl === 'string' ? data.senderAvatarUrl : '',
-          senderIsOwner: data.senderIsOwner === true,
+          senderIsOwner: effectiveSenderOwner,
           senderOwnerStyle: isValidOwnerStyle(data.senderOwnerStyle)
             ? data.senderOwnerStyle
             : DEFAULT_OWNER_STYLE,
@@ -658,6 +702,7 @@ export function subscribeToRoomMessages(
             typeof data.senderOwnerTitle === 'string' && data.senderOwnerTitle.trim()
               ? sanitizeOwnerTitle(data.senderOwnerTitle)
               : DEFAULT_OWNER_TITLE,
+          senderOwnerEpoch: effectiveSenderOwner ? CURRENT_OWNER_EPOCH : undefined,
           type: msgType,
           text: typeof data.text === 'string' ? data.text : '',
           imageUrl: typeof data.imageUrl === 'string' ? data.imageUrl : '',
@@ -751,6 +796,46 @@ function clampTtl(ttlSeconds: number = 0): number {
   return Math.max(0, Math.min(86400, Math.floor(ttlSeconds || 0)));
 }
 
+export async function assertUserCanSendInRoom(
+  userId: string,
+  roomDocId: string,
+  isOwner: boolean
+): Promise<void> {
+  if (!userId || userId === AI_FRIEND_USER_ID || isOwner) return;
+  try {
+    const banSnap = await getDoc(doc(db, 'bans', userId));
+    if (banSnap.exists()) {
+      const b = banSnap.data();
+      const banRec: Pick<UserBanRecord, 'bannedUntilMs' | 'reason'> = {
+        bannedUntilMs: typeof b.bannedUntilMs === 'number' ? b.bannedUntilMs : 0,
+        reason: typeof b.reason === 'string' ? b.reason : '',
+      };
+      if (isUserBanActive(banRec)) {
+        const remain = formatBanRemaining(banRec);
+        const reasonLine = banRec.reason ? `（理由: ${banRec.reason}）` : '';
+        throw new Error(`オーナーにより送信制限中です（${remain}）${reasonLine}`);
+      }
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('オーナーにより送信制限中')) {
+      throw err;
+    }
+  }
+
+  if (!isKeepMemoRoom(roomDocId, userId)) {
+    try {
+      const roomSnap = await getDoc(doc(db, 'rooms', roomDocId));
+      if (roomSnap.exists() && roomSnap.data().isLocked === true) {
+        throw new Error('現在このトークルームはオーナーにより発言ロック（閲覧専用）されています');
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('発言ロック')) {
+        throw err;
+      }
+    }
+  }
+}
+
 export async function sendTextMessage(params: {
   roomDocId: string;
   roomName: string;
@@ -762,6 +847,12 @@ export async function sendTextMessage(params: {
   const { roomDocId, roomName, senderProfile, text, replyTo = null, ttlSeconds = 0 } = params;
   const cleanText = text.trim().slice(0, MAX_MESSAGE_TEXT_LENGTH);
   if (!cleanText) return;
+
+  await assertUserCanSendInRoom(
+    senderProfile.userId,
+    roomDocId,
+    isEffectiveOwner(senderProfile.isOwner, senderProfile.ownerEpoch)
+  );
 
   await ensureRoomExists(
     roomDocId,
@@ -842,7 +933,11 @@ export async function sendOwnerAnnouncement(params: {
       senderId: senderProfile.userId,
       senderName,
       senderAvatarUrl: senderProfile.avatarUrl.slice(0, 180000),
-      ...buildOwnerSenderFields({ ...senderProfile, isOwner: true }),
+      ...buildOwnerSenderFields({
+        ...senderProfile,
+        isOwner: true,
+        ownerEpoch: CURRENT_OWNER_EPOCH,
+      }),
       type: 'text',
       text: formatted,
       imageUrl: '',
@@ -889,6 +984,11 @@ export async function sendStickerMessage(params: {
   ttlSeconds?: number;
 }): Promise<void> {
   const { roomDocId, roomName, senderProfile, stickerId, replyTo = null, ttlSeconds = 0 } = params;
+  await assertUserCanSendInRoom(
+    senderProfile.userId,
+    roomDocId,
+    isEffectiveOwner(senderProfile.isOwner, senderProfile.ownerEpoch)
+  );
   await ensureRoomExists(
     roomDocId,
     roomName,
@@ -994,7 +1094,7 @@ export async function compressAvatarImage(file: File): Promise<string> {
   throw new Error('プロフィール画像のサイズが大きすぎます');
 }
 
-let storageUnavailableForSession = false;
+let storageUnavailableForSession = !isCustomFirebaseConfig;
 
 async function uploadImageToStorageOrFallback(
   file: File,
@@ -1104,6 +1204,12 @@ export async function sendImageMessage(params: {
 }): Promise<void> {
   const { roomDocId, roomName, senderProfile, file, replyTo = null, ttlSeconds = 0 } = params;
 
+  await assertUserCanSendInRoom(
+    senderProfile.userId,
+    roomDocId,
+    isEffectiveOwner(senderProfile.isOwner, senderProfile.ownerEpoch)
+  );
+
   await ensureRoomExists(
     roomDocId,
     roomName,
@@ -1170,6 +1276,12 @@ export async function sendVoiceMessage(params: {
     replyTo = null,
     ttlSeconds = 0,
   } = params;
+
+  await assertUserCanSendInRoom(
+    senderProfile.userId,
+    roomDocId,
+    isEffectiveOwner(senderProfile.isOwner, senderProfile.ownerEpoch)
+  );
 
   await ensureRoomExists(
     roomDocId,
@@ -2096,3 +2208,443 @@ export async function dispatchWebPushForRoomMessage(params: {
   }
 }
 
+// --- Room Moderation (Lock / Slow Mode), Presence, Timed BANs & Server Custom Stickers ---
+
+export async function updateRoomModerationSettings(params: {
+  roomDocId: string;
+  roomName: string;
+  isLocked?: boolean;
+  slowModeSec?: number;
+  lockedBy?: string;
+}): Promise<void> {
+  const { roomDocId, roomName, isLocked, slowModeSec, lockedBy } = params;
+  await ensureRoomExists(roomDocId, roomName);
+  const path = `rooms/${roomDocId}`;
+  try {
+    await updateDoc(doc(db, 'rooms', roomDocId), {
+      ...(typeof isLocked === 'boolean' ? { isLocked } : {}),
+      ...(typeof slowModeSec === 'number'
+        ? { slowModeSec: Math.max(0, Math.min(600, Math.round(slowModeSec))) }
+        : {}),
+      ...(typeof lockedBy === 'string' ? { lockedBy: lockedBy.slice(0, 64) } : {}),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function upsertRoomPresence(params: {
+  roomDocId: string;
+  roomName: string;
+  profile: ChatUserProfile;
+}): Promise<void> {
+  const { roomDocId, roomName, profile } = params;
+  if (!roomDocId || !isValidEntityId(profile.userId) || profile.userId === AI_FRIEND_USER_ID) {
+    return;
+  }
+  try {
+    await ensureRoomExists(roomDocId, roomName, 'passphrase', [profile.userId]);
+    const ownerFields = buildOwnerProfileFields(profile);
+    await setDoc(doc(db, 'rooms', roomDocId, 'presence', profile.userId), {
+      userId: profile.userId,
+      roomId: roomDocId,
+      nickname: sanitizeNickname(profile.nickname) || 'ゲスト',
+      avatarUrl: profile.avatarUrl.slice(0, 180000),
+      isOwner: ownerFields.isOwner,
+      ownerStyle: ownerFields.ownerStyle,
+      ownerTitle: ownerFields.ownerTitle,
+      ownerEpoch: ownerFields.ownerEpoch,
+      lastActiveAtMs: Date.now(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Presence heartbeat is non-fatal
+  }
+}
+
+export async function removeRoomPresence(roomDocId: string, userId: string): Promise<void> {
+  if (!roomDocId || !isValidEntityId(userId) || userId === AI_FRIEND_USER_ID) return;
+  try {
+    await deleteDoc(doc(db, 'rooms', roomDocId, 'presence', userId));
+  } catch {
+    // Non-fatal cleanup
+  }
+}
+
+export function subscribeToRoomPresence(
+  roomDocId: string,
+  onPresence: (entries: RoomPresenceEntry[]) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'rooms', roomDocId, 'presence'),
+    where('roomId', '==', roomDocId),
+    limit(60)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list: RoomPresenceEntry[] = snap.docs.map((d) => {
+        const data = d.data();
+        const effectiveOwner = isEffectiveOwner(data.isOwner, data.ownerEpoch);
+        return {
+          userId: typeof data.userId === 'string' ? data.userId : d.id,
+          roomId: typeof data.roomId === 'string' ? data.roomId : roomDocId,
+          nickname: typeof data.nickname === 'string' ? data.nickname : 'ゲスト',
+          avatarUrl: typeof data.avatarUrl === 'string' ? data.avatarUrl : '',
+          isOwner: effectiveOwner,
+          ownerStyle: isValidOwnerStyle(data.ownerStyle) ? data.ownerStyle : DEFAULT_OWNER_STYLE,
+          ownerTitle:
+            typeof data.ownerTitle === 'string' && data.ownerTitle.trim()
+              ? sanitizeOwnerTitle(data.ownerTitle)
+              : DEFAULT_OWNER_TITLE,
+          ownerEpoch: effectiveOwner ? CURRENT_OWNER_EPOCH : undefined,
+          lastActiveAtMs:
+            typeof data.lastActiveAtMs === 'number' && Number.isFinite(data.lastActiveAtMs)
+              ? data.lastActiveAtMs
+              : toMillis(data.updatedAt),
+        };
+      });
+      list.sort((a, b) => b.lastActiveAtMs - a.lastActiveAtMs);
+      onPresence(list);
+    },
+    (err) => {
+      console.warn('Room presence sync warning:', err);
+    }
+  );
+}
+
+export async function banUserAccount(params: {
+  targetUserId: string;
+  bannedUntilMs: number;
+  durationLabel: string;
+  reason: string;
+  actorProfile: ChatUserProfile;
+}): Promise<void> {
+  const cleanTarget = params.targetUserId.trim();
+  if (!isValidEntityId(cleanTarget)) {
+    throw new Error('有効なユーザーIDを指定してください');
+  }
+  if (cleanTarget === params.actorProfile.userId) {
+    throw new Error('自分自身をBANすることはできません');
+  }
+  if (cleanTarget === AI_FRIEND_USER_ID) {
+    throw new Error('AIフレンドはBAN対象外です');
+  }
+  const path = `bans/${cleanTarget}`;
+  const banRef = doc(db, 'bans', cleanTarget);
+  const payload = {
+    bannedUntilMs: params.bannedUntilMs <= 0 ? 0 : Math.floor(params.bannedUntilMs),
+    durationLabel: (params.durationLabel.trim() || '一時制限').slice(0, 40),
+    reason: params.reason.trim().slice(0, 160),
+    bannedBy: params.actorProfile.userId,
+    bannedByName: sanitizeNickname(params.actorProfile.nickname) || 'オーナー',
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    const existing = await getDoc(banRef);
+    if (!existing.exists()) {
+      await setDoc(banRef, {
+        userId: cleanTarget,
+        scope: 'global',
+        ...payload,
+        createdAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(banRef, payload);
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function unbanUserAccount(targetUserId: string): Promise<void> {
+  const cleanTarget = targetUserId.trim();
+  if (!isValidEntityId(cleanTarget)) return;
+  const path = `bans/${cleanTarget}`;
+  try {
+    await deleteDoc(doc(db, 'bans', cleanTarget));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+function parseUserBanDoc(id: string, data: Record<string, unknown>): UserBanRecord {
+  return {
+    userId: typeof data.userId === 'string' ? data.userId : id,
+    bannedUntilMs:
+      typeof data.bannedUntilMs === 'number' && Number.isFinite(data.bannedUntilMs)
+        ? data.bannedUntilMs
+        : 0,
+    durationLabel: typeof data.durationLabel === 'string' ? data.durationLabel : '一時制限',
+    reason: typeof data.reason === 'string' ? data.reason : '',
+    bannedBy: typeof data.bannedBy === 'string' ? data.bannedBy : '',
+    bannedByName: typeof data.bannedByName === 'string' ? data.bannedByName : 'オーナー',
+    createdAtMs: toMillis(data.createdAt),
+    updatedAtMs: toMillis(data.updatedAt),
+  };
+}
+
+export function subscribeToUserBan(
+  userId: string,
+  onBan: (ban: UserBanRecord | null) => void
+): Unsubscribe {
+  if (!userId || !isValidEntityId(userId) || userId === AI_FRIEND_USER_ID) {
+    onBan(null);
+    return () => {};
+  }
+  return onSnapshot(
+    doc(db, 'bans', userId),
+    (snap) => {
+      if (!snap.exists()) {
+        onBan(null);
+        return;
+      }
+      onBan(parseUserBanDoc(snap.id, snap.data()));
+    },
+    (err) => {
+      console.warn('User ban sync warning:', err);
+    }
+  );
+}
+
+export function subscribeToAllBans(onBans: (bans: UserBanRecord[]) => void): Unsubscribe {
+  const q = query(
+    collection(db, 'bans'),
+    where('scope', '==', 'global'),
+    limit(100)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs.map((d) => parseUserBanDoc(d.id, d.data()));
+      list.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+      onBans(list);
+    },
+    (err) => {
+      console.warn('All bans sync warning:', err);
+    }
+  );
+}
+
+export async function compressCustomStickerImage(
+  file: File,
+  cropSquare: boolean = true
+): Promise<{ blob: Blob; dataUrl: string; mimeType: string }> {
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('スタンプ画像の読み込みに失敗しました'));
+      el.src = objectUrl;
+    });
+
+    const attempts: Array<{ size: number; mime: 'image/webp' | 'image/png'; quality?: number }> = [
+      { size: 220, mime: 'image/webp', quality: 0.88 },
+      { size: 180, mime: 'image/webp', quality: 0.8 },
+      { size: 148, mime: 'image/webp', quality: 0.72 },
+      { size: 140, mime: 'image/png' },
+      { size: 112, mime: 'image/png' },
+    ];
+
+    for (const attempt of attempts) {
+      const canvas = document.createElement('canvas');
+      let targetW = attempt.size;
+      let targetH = attempt.size;
+
+      if (cropSquare) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) throw new Error('画像処理コンテキストを取得できませんでした');
+        const srcSide = Math.max(1, Math.min(img.width, img.height));
+        const sx = Math.max(0, Math.round((img.width - srcSide) / 2));
+        const sy = Math.max(0, Math.round((img.height - srcSide) / 2));
+        ctx.drawImage(img, sx, sy, srcSide, srcSide, 0, 0, targetW, targetH);
+      } else {
+        const scale = Math.min(1, attempt.size / Math.max(img.width, img.height, 1));
+        targetW = Math.max(1, Math.round(img.width * scale));
+        targetH = Math.max(1, Math.round(img.height * scale));
+        canvas.width = targetW;
+        canvas.height = targetH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) throw new Error('画像処理コンテキストを取得できませんでした');
+        ctx.drawImage(img, 0, 0, targetW, targetH);
+      }
+
+      const dataUrl = canvas.toDataURL(attempt.mime, attempt.quality);
+      if (!dataUrl.startsWith(`data:${attempt.mime}`)) {
+        continue;
+      }
+      if (dataUrl.length <= 330000) {
+        const blob = await new Promise<Blob>((resolve, reject) => {
+          canvas.toBlob(
+            (b) => {
+              if (b) resolve(b);
+              else reject(new Error('スタンプ画像データの生成に失敗しました'));
+            },
+            attempt.mime,
+            attempt.quality
+          );
+        });
+        return { blob, dataUrl, mimeType: attempt.mime };
+      }
+    }
+
+    throw new Error('画像サイズが大きすぎます。別の画像でお試しください。');
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+export async function createCustomSticker(params: {
+  file: File;
+  label: string;
+  keywordsRaw?: string;
+  cropSquare?: boolean;
+  creatorProfile: ChatUserProfile;
+}): Promise<CustomStickerEntry> {
+  const cleanLabel =
+    sanitizeCustomStickerLabel(params.label) ||
+    sanitizeCustomStickerLabel(params.file.name.replace(/\.[^.]+$/, '')) ||
+    'マイスタンプ';
+  const keywords = parseCustomStickerKeywords(params.keywordsRaw ?? '', cleanLabel);
+  const stickerId = generateRandomId('cstk');
+  const { blob, dataUrl, mimeType } = await compressCustomStickerImage(
+    params.file,
+    params.cropSquare ?? true
+  );
+
+  let imageUrl = dataUrl;
+  if (!storageUnavailableForSession) {
+    try {
+      storage.maxUploadRetryTime = 2000;
+      storage.maxOperationRetryTime = 2000;
+      const ext = mimeType === 'image/png' ? 'png' : 'webp';
+      const storageRef = ref(storage, `customStickers/${stickerId}.${ext}`);
+      const uploadPromise = (async () => {
+        await uploadBytes(storageRef, blob, { contentType: mimeType });
+        return await getDownloadURL(storageRef);
+      })();
+      const timeoutPromise = new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('Storage upload timeout')), 2500)
+      );
+      const downloadUrl = await Promise.race([uploadPromise, timeoutPromise]);
+      if (downloadUrl && downloadUrl.startsWith('https://') && downloadUrl.length <= 350000) {
+        imageUrl = downloadUrl;
+      }
+    } catch {
+      storageUnavailableForSession = true;
+    }
+  }
+
+  const nowMs = Date.now();
+  const creatorName = sanitizeNickname(params.creatorProfile.nickname) || 'ゲスト';
+  const path = `customStickers/${stickerId}`;
+  try {
+    await setDoc(doc(db, 'customStickers', stickerId), {
+      stickerId,
+      scope: 'global',
+      label: cleanLabel,
+      keywords,
+      imageUrl,
+      creatorId: params.creatorProfile.userId,
+      creatorName,
+      createdAtMs: nowMs,
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+
+  return {
+    stickerId,
+    label: cleanLabel,
+    keywords,
+    imageUrl,
+    creatorId: params.creatorProfile.userId,
+    creatorName,
+    createdAtMs: nowMs,
+  };
+}
+
+function parseCustomStickerDoc(id: string, data: Record<string, unknown>): CustomStickerEntry | null {
+  const imageUrl = typeof data.imageUrl === 'string' ? data.imageUrl : '';
+  if (!imageUrl) return null;
+  return {
+    stickerId: typeof data.stickerId === 'string' ? data.stickerId : id,
+    label: typeof data.label === 'string' && data.label.trim() ? data.label : 'スタンプ',
+    keywords: Array.isArray(data.keywords)
+      ? data.keywords.filter((v): v is string => typeof v === 'string').slice(0, 8)
+      : [],
+    imageUrl,
+    creatorId: typeof data.creatorId === 'string' ? data.creatorId : '',
+    creatorName: typeof data.creatorName === 'string' ? data.creatorName : 'ゲスト',
+    createdAtMs:
+      typeof data.createdAtMs === 'number' && Number.isFinite(data.createdAtMs)
+        ? data.createdAtMs
+        : toMillis(data.createdAt),
+  };
+}
+
+export function subscribeToCustomStickers(
+  onStickers: (stickers: CustomStickerEntry[]) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'customStickers'),
+    where('scope', '==', 'global'),
+    limit(120)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => parseCustomStickerDoc(d.id, d.data()))
+        .filter((s): s is CustomStickerEntry => s !== null);
+      list.sort((a, b) => b.createdAtMs - a.createdAtMs);
+      onStickers(list);
+    },
+    (err) => {
+      console.warn('Custom stickers sync warning:', err);
+    }
+  );
+}
+
+export async function fetchCustomStickerById(
+  stickerId: string
+): Promise<CustomStickerEntry | null> {
+  const cleanId = stickerId.trim();
+  if (!isValidEntityId(cleanId)) return null;
+  try {
+    const snap = await getDoc(doc(db, 'customStickers', cleanId));
+    if (!snap.exists()) return null;
+    return parseCustomStickerDoc(snap.id, snap.data());
+  } catch {
+    return null;
+  }
+}
+
+export async function deleteCustomSticker(
+  stickerId: string,
+  imageUrl?: string
+): Promise<void> {
+  const cleanId = stickerId.trim();
+  if (!isValidEntityId(cleanId)) return;
+  const path = `customStickers/${cleanId}`;
+  try {
+    await deleteDoc(doc(db, 'customStickers', cleanId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+  if (imageUrl && imageUrl.startsWith('https://firebasestorage.googleapis.com')) {
+    for (const ext of ['webp', 'png'] as const) {
+      try {
+        await deleteObject(ref(storage, `customStickers/${cleanId}.${ext}`));
+      } catch {
+        // Ignore storage cleanup errors
+      }
+    }
+  }
+}

@@ -32,6 +32,7 @@ interface FriendsTabProps {
   favoriteFriendIds?: string[];
   friendAliases?: Record<string, string>;
   viewerIsOwner?: boolean;
+  canViewUserIds?: boolean;
   showInlineUserIds?: boolean;
   onOpenOwnerConsole?: () => void;
   onAddFriend: (targetUserId: string) => Promise<void>;
@@ -48,6 +49,7 @@ export function FriendsTab({
   favoriteFriendIds = [],
   friendAliases = {},
   viewerIsOwner = false,
+  canViewUserIds,
   showInlineUserIds = true,
   onOpenOwnerConsole,
   onAddFriend,
@@ -172,7 +174,7 @@ export function FriendsTab({
             <p className="text-xs text-slate-500 truncate mt-0.5">
               {friend.statusMessage || 'ステータスメッセージ未設定'}
             </p>
-            {viewerIsOwner && showInlineUserIds && (
+            {(canViewUserIds ?? viewerIsOwner) && showInlineUserIds && (
               <div className="mt-1">
                 <OwnerIdChip userId={friend.friendId} compact interactive={false} />
               </div>
@@ -560,7 +562,7 @@ export function FriendsTab({
                 </form>
               )}
 
-              {viewerIsOwner && (
+              {(canViewUserIds ?? viewerIsOwner) && (
                 <div className="flex items-center justify-between gap-2 rounded-xl bg-amber-50 border border-amber-200 px-3 py-2">
                   <code className="text-[11px] font-mono text-amber-900 truncate">
                     {selectedFriend.friendId}

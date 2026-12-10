@@ -47,6 +47,8 @@ interface ChatFooterProps {
   scheduledMessages: ScheduledMessage[];
   enterToSend?: boolean;
   stickerSuggestEnabled?: boolean;
+  disabledReason?: string | null;
+  slowModeRemainingSec?: number;
   onChangeDisappearingTtl: (seconds: number) => void;
   onToggleStickerPanel: () => void;
   onCancelReply: () => void;
@@ -81,6 +83,8 @@ export function ChatFooter({
   scheduledMessages,
   enterToSend = true,
   stickerSuggestEnabled = true,
+  disabledReason = null,
+  slowModeRemainingSec = 0,
   onChangeDisappearingTtl,
   onToggleStickerPanel,
   onCancelReply,
@@ -192,7 +196,7 @@ export function ChatFooter({
 
   const submitMessage = async () => {
     const trimmed = text.trim();
-    if (!trimmed || isSending) return;
+    if (!trimmed || isSending || disabledReason || slowModeRemainingSec > 0) return;
     setIsSending(true);
     setText('');
     setUndoDraftBackup(null);
@@ -346,21 +350,22 @@ export function ChatFooter({
     textareaRef.current?.focus();
   };
 
-  const canSend = text.trim().length > 0 && !isSending;
+  const isComposerLocked = Boolean(disabledReason);
+  const canSend = text.trim().length > 0 && !isSending && !isComposerLocked && slowModeRemainingSec <= 0;
   const activeTtlOption =
     DISAPPEARING_TIMER_OPTIONS.find((o) => o.seconds === disappearingTtlSec) ??
     DISAPPEARING_TIMER_OPTIONS[0];
   const allQuickPhrases = [...customPhrases, ...DEFAULT_QUICK_PHRASES];
 
   const suggestedStickers = useMemo(() => {
-    if (!stickerSuggestEnabled || isStickerOpen || !onSendSticker) return [];
+    if (!stickerSuggestEnabled || isStickerOpen || !onSendSticker || isComposerLocked || slowModeRemainingSec > 0) return [];
     const trimmed = text.trim();
     if (!trimmed || trimmed === dismissedSuggestText) return [];
     return getSuggestedStickers(trimmed, 10);
-  }, [dismissedSuggestText, isStickerOpen, onSendSticker, stickerSuggestEnabled, text]);
+  }, [dismissedSuggestText, isComposerLocked, isStickerOpen, onSendSticker, slowModeRemainingSec, stickerSuggestEnabled, text]);
 
   const handleSendSuggestedSticker = async (stickerId: string) => {
-    if (!onSendSticker) return;
+    if (!onSendSticker || isComposerLocked || slowModeRemainingSec > 0) return;
     recordRecentSticker(stickerId);
     setText('');
     setDismissedSuggestText('');
@@ -374,6 +379,20 @@ export function ChatFooter({
 
   return (
     <footer className="relative shrink-0 bg-white border-t border-slate-200 z-20">
+      {(disabledReason || slowModeRemainingSec > 0) && (
+        <div
+          data-testid="composer-restriction-banner"
+          className={`px-3 py-1.5 border-b text-xs font-semibold flex items-center justify-between gap-2 ${
+            disabledReason
+              ? 'bg-rose-50 border-rose-200 text-rose-800'
+              : 'bg-amber-50 border-amber-200 text-amber-800'
+          }`}
+        >
+          <span>
+            {disabledReason || `低速モード中：次の送信まであと ${slowModeRemainingSec}秒`}
+          </span>
+        </div>
+      )}
       {/* LINE-style Real-time Sticker Autosuggest Strip */}
       {suggestedStickers.length > 0 && (
         <div
@@ -880,6 +899,7 @@ export function ChatFooter({
 
           <button
             type="button"
+            disabled={isComposerLocked}
             onClick={() => {
               const next = !isPlusTrayOpen;
               closeAllSubPanels();
@@ -888,7 +908,7 @@ export function ChatFooter({
             aria-label="便利ツールを開く"
             aria-expanded={isPlusTrayOpen}
             title="定型文・投票・ノート・タイマー・壁紙"
-            className={`min-w-[36px] min-h-[40px] rounded-full flex items-center justify-center transition-all cursor-pointer shrink-0 ${
+            className={`min-w-[36px] min-h-[40px] rounded-full flex items-center justify-center transition-all cursor-pointer shrink-0 disabled:opacity-40 ${
               isPlusTrayOpen
                 ? 'bg-[#06C755] text-white rotate-45'
                 : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
@@ -900,9 +920,9 @@ export function ChatFooter({
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
-            disabled={isUploadingImage}
+            disabled={isUploadingImage || isComposerLocked || slowModeRemainingSec > 0}
             aria-label="画像を選択して送信"
-            className="min-w-[36px] min-h-[40px] rounded-full flex items-center justify-center text-slate-600 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50 transition-colors cursor-pointer shrink-0"
+            className="min-w-[36px] min-h-[40px] rounded-full flex items-center justify-center text-slate-600 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-40 transition-colors cursor-pointer shrink-0"
           >
             {isUploadingImage ? (
               <Loader2 className="w-5 h-5 animate-spin text-[#06C755]" aria-hidden="true" />
@@ -913,13 +933,14 @@ export function ChatFooter({
 
           <button
             type="button"
+            disabled={isComposerLocked || slowModeRemainingSec > 0}
             onClick={() => {
               closeAllSubPanels();
               onToggleStickerPanel();
             }}
             aria-label="スタンプパネルを開閉"
             aria-pressed={isStickerOpen}
-            className={`min-w-[36px] min-h-[40px] rounded-full flex items-center justify-center transition-colors cursor-pointer shrink-0 ${
+            className={`min-w-[36px] min-h-[40px] rounded-full flex items-center justify-center transition-colors cursor-pointer shrink-0 disabled:opacity-40 ${
               isStickerOpen
                 ? 'bg-[#06C755]/15 text-[#06C755]'
                 : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
@@ -933,6 +954,7 @@ export function ChatFooter({
               ref={textareaRef}
               rows={1}
               value={text}
+              disabled={isComposerLocked}
               onChange={(e) => {
                 setText(e.target.value);
                 notifyTyping(e.target.value);
@@ -946,9 +968,17 @@ export function ChatFooter({
               onCompositionStart={() => setIsComposing(true)}
               onCompositionEnd={() => setIsComposing(false)}
               maxLength={MAX_MESSAGE_TEXT_LENGTH}
-              placeholder={enterToSend ? 'メッセージを入力' : 'メッセージを入力（Ctrl+Enterで送信）'}
+              placeholder={
+                disabledReason
+                  ? disabledReason
+                  : slowModeRemainingSec > 0
+                    ? `低速モード中（あと ${slowModeRemainingSec}秒）`
+                    : enterToSend
+                      ? 'メッセージを入力'
+                      : 'メッセージを入力（Ctrl+Enterで送信）'
+              }
               aria-label="メッセージを入力"
-              className="w-full min-h-[40px] max-h-[120px] resize-none rounded-[20px] bg-[#F1F3F6] px-3.5 py-2 text-[16px] md:text-[15px] leading-[1.4] text-slate-900 placeholder:text-[14px] placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#06C755]/30 focus:bg-white border border-transparent focus:border-[#06C755]/50 transition-colors block"
+              className="w-full min-h-[40px] max-h-[120px] resize-none rounded-[20px] bg-[#F1F3F6] px-3.5 py-2 text-[16px] md:text-[15px] leading-[1.4] text-slate-900 placeholder:text-[14px] placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#06C755]/30 focus:bg-white border border-transparent focus:border-[#06C755]/50 transition-colors block disabled:opacity-60"
             />
           </div>
 
@@ -982,10 +1012,10 @@ export function ChatFooter({
             <button
               type="button"
               onClick={() => void startVoiceRecording()}
-              disabled={isUploadingVoice}
+              disabled={isUploadingVoice || isComposerLocked || slowModeRemainingSec > 0}
               aria-label="音声メッセージを録音して送信"
               title="音声メッセージ録音"
-              className="min-w-[40px] min-h-[40px] rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700 cursor-pointer flex items-center justify-center transition-colors shrink-0 disabled:opacity-50"
+              className="min-w-[40px] min-h-[40px] rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700 cursor-pointer flex items-center justify-center transition-colors shrink-0 disabled:opacity-40"
             >
               {isUploadingVoice ? (
                 <Loader2 className="w-4 h-4 animate-spin text-[#06C755]" aria-hidden="true" />

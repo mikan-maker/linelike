@@ -1,6 +1,7 @@
-import type { ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
+import type { CustomStickerEntry } from '../utils/chatLogic';
 
-export type StickerPackId = 'pack_sc' | 'pack_shark' | 'pack_ut' | 'pack_orig';
+export type StickerPackId = 'pack_sc' | 'pack_shark' | 'pack_ut' | 'pack_orig' | 'pack_custom';
 
 export interface StickerDefinition {
   id: string;
@@ -9,6 +10,9 @@ export interface StickerDefinition {
   keywords: string[];
   caption: string;
   imagePath?: string;
+  creatorId?: string;
+  creatorName?: string;
+  createdAtMs?: number;
   bg?: string;
   accent?: string;
   renderCharacter?: (accent: string) => ReactNode;
@@ -19,6 +23,7 @@ export const STICKER_PACKS: ReadonlyArray<{ id: StickerPackId; label: string }> 
   { id: 'pack_shark', label: 'サメと海の仲間たち (40)' },
   { id: 'pack_ut', label: 'キャラスタンプ (40)' },
   { id: 'pack_orig', label: 'オリジナル (24)' },
+  { id: 'pack_custom', label: 'みんなのスタンプ' },
 ];
 
 const BearHappy = (accent: string) => (
@@ -254,12 +259,70 @@ export const STICKERS: StickerDefinition[] = [
   ...ORIGINAL_SVG_STICKERS,
 ];
 
+let customStickerDefs: StickerDefinition[] = [];
+const customStickerListeners = new Set<() => void>();
+let customStickerResolver: ((stickerId: string) => Promise<CustomStickerEntry | null>) | null = null;
+const pendingStickerLookups = new Set<string>();
+
+function toStickerDef(entry: CustomStickerEntry): StickerDefinition {
+  return {
+    id: entry.stickerId,
+    pack: 'pack_custom',
+    label: entry.label,
+    caption: entry.label,
+    keywords: entry.keywords,
+    imagePath: entry.imageUrl,
+    creatorId: entry.creatorId,
+    creatorName: entry.creatorName,
+    createdAtMs: entry.createdAtMs,
+  };
+}
+
+function notifyCustomStickerListeners() {
+  for (const listener of customStickerListeners) {
+    listener();
+  }
+}
+
+export function setCustomStickersRegistry(entries: ReadonlyArray<CustomStickerEntry>): void {
+  customStickerDefs = entries.map(toStickerDef);
+  notifyCustomStickerListeners();
+}
+
+export function upsertCustomStickerInRegistry(entry: CustomStickerEntry): void {
+  const nextDef = toStickerDef(entry);
+  customStickerDefs = [nextDef, ...customStickerDefs.filter((s) => s.id !== entry.stickerId)];
+  notifyCustomStickerListeners();
+}
+
+export function setCustomStickerResolver(
+  resolver: ((stickerId: string) => Promise<CustomStickerEntry | null>) | null
+): void {
+  customStickerResolver = resolver;
+}
+
+export function getCustomStickerDefinitions(): StickerDefinition[] {
+  return customStickerDefs;
+}
+
+export function subscribeCustomStickerRegistry(listener: () => void): () => void {
+  customStickerListeners.add(listener);
+  return () => {
+    customStickerListeners.delete(listener);
+  };
+}
+
+export function getAllStickersWithCustom(): StickerDefinition[] {
+  return [...customStickerDefs, ...STICKERS];
+}
+
 export function getStickerById(stickerId: string): StickerDefinition | undefined {
-  return STICKERS.find((s) => s.id === stickerId);
+  return customStickerDefs.find((s) => s.id === stickerId) ?? STICKERS.find((s) => s.id === stickerId);
 }
 
 export function searchStickers(query: string, pack?: StickerPackId): StickerDefinition[] {
-  const pool = pack ? STICKERS.filter((s) => s.pack === pack) : STICKERS;
+  const all = getAllStickersWithCustom();
+  const pool = pack ? all.filter((s) => s.pack === pack) : all;
   const q = query.trim().toLowerCase();
   if (!q) return pool;
   return pool.filter(
@@ -284,7 +347,7 @@ export function getSuggestedStickers(
   if (q.length < 2 && !allowSingle) return [];
 
   const scored: Array<{ sticker: StickerDefinition; score: number }> = [];
-  for (const s of STICKERS) {
+  for (const s of getAllStickersWithCustom()) {
     const labelLower = s.label.toLowerCase();
     const captionLower = s.caption.toLowerCase();
     let score = 0;
@@ -320,16 +383,51 @@ export function StickerArt({
   stickerId: string;
   size?: number;
 }) {
-  const sticker = getStickerById(stickerId) ?? STICKERS[0];
+  const [, setTick] = useState(0);
+
+  useEffect(() => {
+    const unsub = subscribeCustomStickerRegistry(() => setTick((t) => t + 1));
+    if (
+      stickerId.startsWith('cstk_') &&
+      !getStickerById(stickerId) &&
+      customStickerResolver &&
+      !pendingStickerLookups.has(stickerId)
+    ) {
+      pendingStickerLookups.add(stickerId);
+      void customStickerResolver(stickerId)
+        .then((entry) => {
+          if (entry) upsertCustomStickerInRegistry(entry);
+        })
+        .finally(() => {
+          pendingStickerLookups.delete(stickerId);
+        });
+    }
+    return unsub;
+  }, [stickerId]);
+
+  const found = getStickerById(stickerId);
+  if (!found && stickerId.startsWith('cstk_')) {
+    return (
+      <div
+        style={{ width: size, height: size }}
+        className="rounded-2xl bg-slate-100 border border-slate-200 flex items-center justify-center text-[11px] font-semibold text-slate-400 select-none"
+      >
+        読み込み中…
+      </div>
+    );
+  }
+
+  const sticker = found ?? STICKERS[0];
 
   if (sticker.imagePath) {
     return (
       <img
         src={sticker.imagePath}
         alt={`スタンプ: ${sticker.label}`}
+        data-sticker-id={sticker.id}
         style={{ width: size, height: size }}
-        className="select-none object-contain block pointer-events-none drop-shadow-[0_1px_2px_rgba(0,0,0,0.16)]"
-        loading="lazy"
+        className="select-none object-contain block pointer-events-none drop-shadow-[0_1px_2px_rgba(0,0,0,0.16)] rounded-xl"
+        loading={sticker.imagePath.startsWith('data:') ? 'eager' : 'lazy'}
       />
     );
   }
@@ -341,6 +439,7 @@ export function StickerArt({
       viewBox="0 0 100 100"
       role="img"
       aria-label={`スタンプ: ${sticker.label}`}
+      data-sticker-id={sticker.id}
       className="select-none block"
     >
       <rect x="4" y="4" width="92" height="92" rx="24" fill={sticker.bg ?? '#DCFCE7'} />
@@ -361,3 +460,4 @@ export function StickerArt({
     </svg>
   );
 }
+

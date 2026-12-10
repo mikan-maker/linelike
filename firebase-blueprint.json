@@ -39,6 +39,9 @@
           "minLength": 0,
           "maxLength": 24
         },
+        "ownerEpoch": {
+          "type": "number"
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -94,6 +97,9 @@
           "type": "string",
           "minLength": 0,
           "maxLength": 24
+        },
+        "ownerEpoch": {
+          "type": "number"
         },
         "roomId": {
           "type": "string",
@@ -279,6 +285,17 @@
           "minLength": 0,
           "maxLength": 40
         },
+        "isLocked": {
+          "type": "boolean"
+        },
+        "slowModeSec": {
+          "type": "number"
+        },
+        "lockedBy": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 64
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -348,6 +365,9 @@
           "type": "string",
           "minLength": 0,
           "maxLength": 24
+        },
+        "senderOwnerEpoch": {
+          "type": "number"
         },
         "type": {
           "type": "string",
@@ -536,6 +556,58 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["subId", "ownerId", "endpoint", "p256dh", "auth", "platform", "updatedAt"]
+    },
+    "CustomSticker": {
+      "title": "CustomSticker",
+      "description": "Server-persisted custom sticker created from any user's uploaded image and usable by everyone.",
+      "type": "object",
+      "properties": {
+        "stickerId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "scope": { "type": "string", "enum": ["global"] },
+        "label": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "keywords": { "type": "array", "description": "Up to 8 search keywords." },
+        "imageUrl": { "type": "string", "minLength": 1, "maxLength": 350000 },
+        "creatorId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "creatorName": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "createdAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["stickerId", "scope", "label", "keywords", "imageUrl", "creatorId", "creatorName", "createdAtMs", "createdAt"]
+    },
+    "UserBan": {
+      "title": "UserBan",
+      "description": "Timed or permanent user ban record enforced across rooms.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "scope": { "type": "string", "enum": ["global"] },
+        "bannedUntilMs": { "type": "number", "description": "Unix epoch ms when ban expires, or 0 for permanent." },
+        "durationLabel": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "reason": { "type": "string", "minLength": 0, "maxLength": 160 },
+        "bannedBy": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "bannedByName": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "scope", "bannedUntilMs", "durationLabel", "reason", "bannedBy", "bannedByName", "createdAt", "updatedAt"]
+    },
+    "RoomPresence": {
+      "title": "RoomPresence",
+      "description": "Live participant presence heartbeat inside a room.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "roomId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "nickname": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "avatarUrl": { "type": "string", "minLength": 0, "maxLength": 180000 },
+        "isOwner": { "type": "boolean" },
+        "ownerStyle": { "type": "string", "minLength": 0, "maxLength": 32 },
+        "ownerTitle": { "type": "string", "minLength": 0, "maxLength": 24 },
+        "ownerEpoch": { "type": "number" },
+        "lastActiveAtMs": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "roomId", "nickname", "avatarUrl", "lastActiveAtMs", "updatedAt"]
     }
   },
   "firestore": {
@@ -590,6 +662,18 @@
     "/rooms/{roomId}/typing/{userId}": {
       "schema": { "$ref": "#/entities/TypingStatus" },
       "description": "Typing indicators inside a room."
+    },
+    "/rooms/{roomId}/presence/{userId}": {
+      "schema": { "$ref": "#/entities/RoomPresence" },
+      "description": "Active room participant presence heartbeat."
+    },
+    "/customStickers/{stickerId}": {
+      "schema": { "$ref": "#/entities/CustomSticker" },
+      "description": "Globally shared user-created custom stickers."
+    },
+    "/bans/{userId}": {
+      "schema": { "$ref": "#/entities/UserBan" },
+      "description": "Global timed or permanent ban records managed by Owners."
     }
   }
 }

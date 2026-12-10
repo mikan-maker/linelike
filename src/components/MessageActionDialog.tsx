@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import {
+  Ban,
   Bookmark,
   Check,
   Copy,
@@ -34,8 +35,10 @@ interface MessageActionDialogProps {
   isDeleting: boolean;
   isBookmarked?: boolean;
   viewerIsOwner?: boolean;
+  canViewUserIds?: boolean;
   knownUserNames?: Record<string, string>;
   onDirectDmUser?: (userId: string, nicknameHint?: string) => void;
+  onBanUser?: (userId: string, nicknameHint?: string) => void;
   onReact: (message: ChatMessage, emoji: string) => void;
   onReply: (message: ChatMessage) => void;
   onEditMessage?: (message: ChatMessage, newText: string) => Promise<void>;
@@ -57,8 +60,10 @@ export function MessageActionDialog({
   isDeleting,
   isBookmarked = false,
   viewerIsOwner = false,
+  canViewUserIds,
   knownUserNames = {},
   onDirectDmUser,
+  onBanUser,
   onReact,
   onReply,
   onEditMessage,
@@ -161,15 +166,23 @@ export function MessageActionDialog({
         </div>
 
         <div className="flex-1 min-h-0 overflow-y-auto chat-scroll">
-          {/* Owner Inspector Panel: Sender u_... ID, exact timestamp & readBy IDs */}
-          {viewerIsOwner && (
+          {/* Code Inspector Panel: VIP & Owner see sender u_... ID; Owner also sees readBy IDs */}
+          {(canViewUserIds ?? viewerIsOwner) && (
             <div
               data-testid="owner-message-inspector"
-              className="px-4 py-3 bg-gradient-to-br from-amber-50/90 to-slate-50 border-b border-amber-200/80 space-y-2"
+              className={`px-4 py-3 border-b space-y-2 ${
+                viewerIsOwner
+                  ? 'bg-gradient-to-br from-amber-50/90 to-slate-50 border-amber-200/80'
+                  : 'bg-sky-50/70 border-sky-200/70'
+              }`}
             >
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5 min-w-0">
-                  <Crown className="w-3.5 h-3.5 text-amber-600 shrink-0" aria-hidden="true" />
+                  {viewerIsOwner ? (
+                    <Crown className="w-3.5 h-3.5 text-amber-600 shrink-0" aria-hidden="true" />
+                  ) : (
+                    <Eye className="w-3.5 h-3.5 text-sky-600 shrink-0" aria-hidden="true" />
+                  )}
                   <OwnerName
                     name={message.senderName}
                     isOwner={message.senderIsOwner}
@@ -191,11 +204,13 @@ export function MessageActionDialog({
               </div>
 
               <div className="flex items-center gap-2 flex-wrap">
-                <span className="text-[10px] font-bold text-amber-900">送信者ID:</span>
+                <span className={`text-[10px] font-bold ${viewerIsOwner ? 'text-amber-900' : 'text-sky-900'}`}>
+                  送信者コード:
+                </span>
                 <OwnerIdChip userId={message.senderId} />
               </div>
 
-              {message.readBy.length > 0 && (
+              {viewerIsOwner && message.readBy.length > 0 && (
                 <div className="pt-1 border-t border-amber-200/60 space-y-1">
                   <p className="text-[10px] font-bold text-slate-600 flex items-center gap-1">
                     <Eye className="w-3 h-3 text-amber-700" aria-hidden="true" />
@@ -378,6 +393,20 @@ export function MessageActionDialog({
                 >
                   <MessageCircle className="w-4 h-4 text-amber-600" aria-hidden="true" />
                   <span>この人と直接DMを開く</span>
+                </button>
+              )}
+
+            {viewerIsOwner &&
+              !isOwn &&
+              message.senderId.startsWith('u_') &&
+              onBanUser && (
+                <button
+                  type="button"
+                  onClick={() => onBanUser(message.senderId, message.senderName)}
+                  className="w-full min-h-[44px] px-4 rounded-xl flex items-center gap-3 text-sm font-semibold text-rose-700 bg-rose-50/80 hover:bg-rose-100 transition-colors cursor-pointer"
+                >
+                  <Ban className="w-4 h-4 text-rose-600" aria-hidden="true" />
+                  <span>この人を一定期間BANする</span>
                 </button>
               )}
 

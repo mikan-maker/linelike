@@ -13,19 +13,24 @@ import {
   buildTranslatePrompt,
   CHAT_WALLPAPERS,
   collectDiscoveredUsers,
+  computeBanUntilMs,
   computePollResults,
   computeTotalUnreadCount,
   countUnreadMessagesInRoom,
+  CURRENT_OWNER_EPOCH,
   DEFAULT_CHAT_PREFERENCES,
   deriveDmRoomId,
   deriveKeepMemoRoomId,
   deriveRoomDocId,
+  evaluateImageSendRate,
+  evaluateSlowModeRemainingSec,
   extractPuterResponseText,
   extractUrls,
   filterRooms,
   filterRoomsByFolder,
   findFirstUnreadMessageId,
   findMatchingMessageIds,
+  formatBanRemaining,
   formatCallDuration,
   formatChecklistLine,
   formatDateSeparator,
@@ -41,11 +46,13 @@ import {
   getRoomNameFromSearch,
   getUnreadIncomingMessageIds,
   getWallpaperTheme,
+  isEffectiveOwner,
   isKeepMemoRoom,
   isMessageBookmarked,
   isMessageEdited,
   isMessageExpired,
   isRoomUnread,
+  isUserBanActive,
   loadBookmarkedMessages,
   loadChatPreferences,
   loadNotificationHistory,
@@ -53,9 +60,11 @@ import {
   OWNER_REACTION_EMOJIS,
   OWNER_STYLES,
   parseChecklistLine,
+  parseCustomStickerKeywords,
   parseLinkCardInfo,
   parseSmartReplySuggestions,
   parseVoteIndices,
+  sanitizeCustomStickerLabel,
   sha256Hex,
   shouldNotifyIncomingMessage,
   shouldTriggerInAppNotification,
@@ -68,6 +77,7 @@ import {
   toggleReactionMap,
   validateOutgoingText,
   verifyOwnerPassword,
+  verifyVipPassword,
 } from './chatLogic';
 import {
   ATTACHED_IMAGE_STICKERS,
@@ -917,6 +927,107 @@ test('classifyVapidResponse, resolvePushApiUrl, shared pushServer, and Netlify P
     if (prevPriv !== undefined) process.env.VAPID_PRIVATE_KEY = prevPriv;
   }
 });
+
+test('VIP password AdminLike, Owner epoch wipe, Timed BAN, Slow Mode, Custom Stickers, and Image Rate Limiter work properly', () => {
+  // VIP password check (AdminLike only)
+  assert.equal(verifyVipPassword('AdminLike'), true);
+  assert.equal(verifyVipPassword('  AdminLike  '), true);
+  assert.equal(verifyVipPassword('watano.1'), false);
+  assert.equal(verifyVipPassword('adminlike'), false);
+  assert.equal(verifyVipPassword(''), false);
+
+  // Owner epoch wipe: pre-epoch (missing or epoch 1) is NOT effective Owner
+  assert.equal(isEffectiveOwner(true, undefined), false);
+  assert.equal(isEffectiveOwner(true, 1), false);
+  assert.equal(isEffectiveOwner(false, CURRENT_OWNER_EPOCH), false);
+  assert.equal(isEffectiveOwner(true, CURRENT_OWNER_EPOCH), true);
+
+  // collectDiscoveredUsers strips legacy pre-epoch Owner flags & merges live room presence
+  const discovered = collectDiscoveredUsers({
+    selfProfile: {
+      userId: 'u_me',
+      nickname: '自分',
+      statusMessage: '',
+      avatarUrl: '',
+      isOwner: true,
+      ownerEpoch: 1, // legacy epoch!
+    },
+    friends: [
+      {
+        friendId: 'u_friend',
+        ownerId: 'u_me',
+        nickname: '友達',
+        statusMessage: '',
+        avatarUrl: '',
+        roomId: 'dm_1',
+        addedAtMs: 1000,
+        isOwner: true, // legacy without epoch
+      },
+    ],
+    rooms: [],
+    recentAccounts: [],
+    roomPresence: [
+      {
+        userId: 'u_guest_in_room',
+        roomId: 'r_test',
+        nickname: '入室者A',
+        avatarUrl: '',
+        isOwner: false,
+        lastActiveAtMs: 99_900,
+      },
+    ],
+    nowMs: 100_000,
+  });
+  assert.equal(discovered.find((u) => u.userId === 'u_me')?.isOwner, false);
+  assert.equal(discovered.find((u) => u.userId === 'u_friend')?.isOwner, false);
+  const inRoomUser = discovered.find((u) => u.userId === 'u_guest_in_room');
+  assert.ok(inRoomUser);
+  assert.equal(inRoomUser?.isOnlineInRoom, true);
+  assert.equal(inRoomUser?.nickname, '入室者A');
+
+  // Timed BAN helpers
+  const now = 1_000_000;
+  const activeBan = { bannedUntilMs: computeBanUntilMs(5 * 60 * 1000, now) };
+  assert.equal(isUserBanActive(activeBan, now + 60_000), true);
+  assert.equal(isUserBanActive(activeBan, now + 5 * 60 * 1000 + 1), false);
+  assert.equal(formatBanRemaining(activeBan, now + 60_000), '残り 4分');
+  assert.equal(isUserBanActive({ bannedUntilMs: 0 }, now + 999_999_999), true);
+  assert.equal(formatBanRemaining({ bannedUntilMs: 0 }, now), '無期限（永久）');
+
+  // Slow mode countdown
+  assert.equal(
+    evaluateSlowModeRemainingSec({ slowModeSec: 15, isOwner: false, lastSentAtMs: now - 5_000, nowMs: now }),
+    10
+  );
+  assert.equal(
+    evaluateSlowModeRemainingSec({ slowModeSec: 15, isOwner: true, lastSentAtMs: now - 5_000, nowMs: now }),
+    0
+  );
+  assert.equal(
+    evaluateSlowModeRemainingSec({ slowModeSec: 15, isOwner: false, lastSentAtMs: now - 20_000, nowMs: now }),
+    0
+  );
+
+  // Custom sticker sanitizers
+  assert.equal(sanitizeCustomStickerLabel('  推しの笑顔  '), '推しの笑顔');
+  assert.deepEqual(
+    parseCustomStickerKeywords('最高、かわいい #推し 最高', '推しの笑顔'),
+    ['推しの笑顔', '最高', 'かわいい', '推し']
+  );
+
+  // Image spam warning & cooldown rate evaluator
+  assert.equal(evaluateImageSendRate([now - 1000, now - 500], now).status, 'ok');
+  const warnEval = evaluateImageSendRate([now - 4000, now - 3000, now - 1000], now);
+  assert.equal(warnEval.status, 'warning');
+  assert.equal(warnEval.countLast60s, 3);
+  const cooldownEval = evaluateImageSendRate(
+    [now - 5000, now - 4000, now - 3000, now - 2000, now - 1000, now - 500],
+    now
+  );
+  assert.equal(cooldownEval.status, 'cooldown');
+  assert.ok(cooldownEval.cooldownRemainingSec >= 5);
+});
+
 
 
 

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDown,
   BarChart3,
   Bookmark,
@@ -7,9 +8,11 @@ import {
   ChevronRight,
   ChevronUp,
   Loader2,
+  Lock,
   MessageSquareText,
   Pin,
   Search,
+  ShieldAlert,
   Sparkles,
   X,
 } from 'lucide-react';
@@ -37,6 +40,7 @@ import {
   forwardMessageToRoom,
   markMessagesAsRead,
   pinMessageInRoom,
+  removeRoomPresence,
   renameGroupRoom,
   sendImageMessage,
   sendStickerMessage,
@@ -47,11 +51,13 @@ import {
   subscribeToRoomMessages,
   subscribeToRoomNotes,
   subscribeToRoomPolls,
+  subscribeToRoomPresence,
   subscribeToTyping,
   toggleMessageReaction,
   toggleRoomNoteChecklistItem,
   unpinMessageInRoom,
   unsendMessage,
+  upsertRoomPresence,
   voteOnRoomPoll,
 } from '../services/chatService';
 import {
@@ -59,10 +65,14 @@ import {
   AI_FRIEND_USER_ID,
   buildInviteShareUrl,
   buildRoomShareUrl,
+  collectDiscoveredUsers,
   computePollResults,
   deriveDmRoomId,
+  evaluateImageSendRate,
+  evaluateSlowModeRemainingSec,
   findFirstUnreadMessageId,
   findMatchingMessageIds,
+  formatBanRemaining,
   formatDateSeparator,
   formatTranscriptText,
   getMessagePreviewText,
@@ -72,8 +82,11 @@ import {
   isMessageBookmarked,
   isMessageExpired,
   isSameDay,
+  isUserBanActive,
+  loadRecentImageSendTimestamps,
   loadRoomReadMap,
   loadRoomWallpaper,
+  recordImageSendTimestamp,
   saveRoomReadTimestamp,
   saveRoomWallpaper,
   shouldNotifyIncomingMessage,
@@ -87,8 +100,10 @@ import {
   type ReplyRef,
   type RoomNote,
   type RoomPoll,
+  type RoomPresenceEntry,
   type RoomSummary,
   type ScheduledMessage,
+  type UserBanRecord,
 } from '../utils/chatLogic';
 import { generateAiChatResponse, generateAiSmartReplies } from '../services/aiService';
 import {
@@ -120,9 +135,15 @@ interface TalkRoomScreenProps {
   mutedRoomIds: string[];
   bookmarkedMessages?: BookmarkedMessageItem[];
   viewerIsOwner?: boolean;
+  canViewUserIds?: boolean;
   showInlineUserIds?: boolean;
+  myBanRecord?: UserBanRecord | null;
   onOpenOwnerConsole?: () => void;
+  onOpenRoomParticipants?: () => void;
+  onBanUser?: (userId: string, nicknameHint?: string) => void;
   onMessagesChange?: (messages: ChatMessage[]) => void;
+  onPresenceChange?: (presence: RoomPresenceEntry[]) => void;
+  onRoomMetaChange?: (room: RoomSummary | null) => void;
   onToggleBookmark?: (
     message: ChatMessage,
     roomName: string,
@@ -155,9 +176,15 @@ export function TalkRoomScreen({
   mutedRoomIds,
   bookmarkedMessages = [],
   viewerIsOwner = false,
+  canViewUserIds,
   showInlineUserIds = true,
+  myBanRecord = null,
   onOpenOwnerConsole,
+  onOpenRoomParticipants,
+  onBanUser,
   onMessagesChange,
+  onPresenceChange,
+  onRoomMetaChange,
   onToggleBookmark,
   onRoomRenamed,
   onDirectDmUser,
@@ -172,7 +199,13 @@ export function TalkRoomScreen({
   onCancelScheduled,
 }: TalkRoomScreenProps) {
   const [roomMeta, setRoomMeta] = useState<RoomSummary | null>(null);
+  const [roomPresence, setRoomPresence] = useState<RoomPresenceEntry[]>([]);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [lastSentAtMs, setLastSentAtMs] = useState(0);
+  const [imageSpamBanner, setImageSpamBanner] = useState<{
+    status: 'warning' | 'cooldown';
+    message: string;
+  } | null>(null);
   const [polls, setPolls] = useState<RoomPoll[]>([]);
   const [notes, setNotes] = useState<RoomNote[]>([]);
   const [typingNames, setTypingNames] = useState<string[]>([]);
@@ -262,13 +295,18 @@ export function TalkRoomScreen({
     setShowScrollDown(false);
     setAiSmartReplies([]);
     setIsAiTyping(false);
+    setRoomPresence([]);
+    setLastSentAtMs(0);
+    setImageSpamBanner(null);
     setWallpaperId(loadRoomWallpaper(roomId));
     initialLastReadMsRef.current = loadRoomReadMap()[roomId] ?? 0;
     prevMessageCountRef.current = 0;
     onMessagesChange?.([]);
-  }, [onMessagesChange, roomId]);
+    onPresenceChange?.([]);
+    onRoomMetaChange?.(null);
+  }, [onMessagesChange, onPresenceChange, onRoomMetaChange, roomId]);
 
-  // Subscribe to Room metadata, Messages, Polls, Notes, Typing, and WebRTC Calls
+  // Subscribe to Room metadata, Presence, Messages, Polls, Notes, Typing, and WebRTC Calls
   useEffect(() => {
     let active = true;
     setIsLoadingMessages(true);
@@ -285,10 +323,20 @@ export function TalkRoomScreen({
     const unsubRoom = subscribeToRoom(
       roomId,
       (meta) => {
-        if (active) setRoomMeta(meta);
+        if (active) {
+          setRoomMeta(meta);
+          onRoomMetaChange?.(meta);
+        }
       },
       (err) => console.warn('Room meta error:', err)
     );
+
+    const unsubPresence = subscribeToRoomPresence(roomId, (nextPresence) => {
+      if (active) {
+        setRoomPresence(nextPresence);
+        onPresenceChange?.(nextPresence);
+      }
+    });
 
     const unsubMessages = subscribeToRoomMessages(
       roomId,
@@ -338,36 +386,83 @@ export function TalkRoomScreen({
     return () => {
       active = false;
       unsubRoom();
+      unsubPresence();
       unsubMessages();
       unsubPolls();
       unsubNotes();
       unsubTyping();
       unsubCalls();
     };
-  }, [onRoomReadUpdated, profile.userId, roomId, roomName, roomType]);
+  }, [onPresenceChange, onRoomMetaChange, onRoomReadUpdated, profile.userId, roomId, roomName, roomType]);
 
-  // Live 1s countdown ticker & automatic deletion for expiring messages
+  // Live Room Presence Heartbeat (allows Owner to view active participants & u_ codes)
+  useEffect(() => {
+    if (!roomId || !profile.userId) return;
+    let disposed = false;
+
+    const sendHeartbeat = () => {
+      if (disposed || document.visibilityState === 'hidden') return;
+      void upsertRoomPresence({
+        roomDocId: roomId,
+        roomName,
+        profile,
+      });
+    };
+
+    sendHeartbeat();
+    const timer = window.setInterval(sendHeartbeat, 35_000);
+    const onVisChange = () => {
+      if (document.visibilityState === 'visible') {
+        sendHeartbeat();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisChange);
+
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisChange);
+      void removeRoomPresence(roomId, profile.userId);
+    };
+  }, [profile, roomId, roomName]);
+
+  // Live 1s countdown ticker & automatic deletion for expiring messages + BAN/slow-mode/image cooldown
   const hasActiveTimers = useMemo(
     () => messages.some((m) => m.ttlSeconds > 0 && m.expireAtMs > 0),
     [messages]
   );
+  const needsLiveTicker =
+    hasActiveTimers ||
+    isUserBanActive(myBanRecord, nowMs) ||
+    (!viewerIsOwner && (roomMeta?.slowModeSec ?? 0) > 0 && lastSentAtMs > 0) ||
+    imageSpamBanner?.status === 'cooldown';
 
   useEffect(() => {
-    if (!hasActiveTimers) return;
+    if (!needsLiveTicker) return;
     const interval = window.setInterval(() => {
       const current = Date.now();
       setNowMs(current);
-      messages.forEach((m) => {
-        if (isMessageExpired(m, current) && !expiringIdsRef.current.has(m.id)) {
-          expiringIdsRef.current.add(m.id);
-          void deleteExpiredMessage(roomId, m.id).finally(() => {
-            expiringIdsRef.current.delete(m.id);
-          });
+      if (hasActiveTimers) {
+        messages.forEach((m) => {
+          if (isMessageExpired(m, current) && !expiringIdsRef.current.has(m.id)) {
+            expiringIdsRef.current.add(m.id);
+            void deleteExpiredMessage(roomId, m.id).finally(() => {
+              expiringIdsRef.current.delete(m.id);
+            });
+          }
+        });
+      }
+      if (imageSpamBanner?.status === 'cooldown') {
+        const recheck = evaluateImageSendRate(loadRecentImageSendTimestamps(current), current);
+        if (recheck.status !== 'cooldown') {
+          setImageSpamBanner(null);
+        } else {
+          setImageSpamBanner({ status: 'cooldown', message: recheck.message });
         }
-      });
+      }
     }, 1000);
     return () => window.clearInterval(interval);
-  }, [hasActiveTimers, messages, roomId]);
+  }, [hasActiveTimers, imageSpamBanner?.status, messages, needsLiveTicker, roomId]);
 
   // Auto-scroll to bottom & play receive sound on new incoming messages
   const scrollToBottom = useCallback((smooth = true) => {
@@ -786,7 +881,35 @@ export function TalkRoomScreen({
     }
   };
 
+  const isBanActive = isUserBanActive(myBanRecord, nowMs);
+  const slowModeRemainingSec = evaluateSlowModeRemainingSec({
+    slowModeSec: roomMeta?.slowModeSec ?? 0,
+    isOwner: viewerIsOwner,
+    lastSentAtMs,
+    nowMs,
+  });
+  const composerDisabledReason = isBanActive
+    ? `アカウント利用制限中（${formatBanRemaining(myBanRecord, nowMs)}）${
+        myBanRecord?.reason ? `：${myBanRecord.reason}` : ''
+      }`
+    : roomMeta?.isLocked && !viewerIsOwner
+      ? 'オーナーにより発言ロック中（閲覧専用）'
+      : null;
+
+  const assertCanCompose = (): boolean => {
+    if (composerDisabledReason) {
+      showToast(composerDisabledReason);
+      return false;
+    }
+    if (slowModeRemainingSec > 0) {
+      showToast(`低速モード中です（あと ${slowModeRemainingSec}秒）`);
+      return false;
+    }
+    return true;
+  };
+
   const handleSendText = async (text: string) => {
+    if (!assertCanCompose()) return;
     try {
       await sendTextMessage({
         roomDocId: roomId,
@@ -796,6 +919,7 @@ export function TalkRoomScreen({
         replyTo: replyingTo,
         ttlSeconds: disappearingTtlSec,
       });
+      setLastSentAtMs(Date.now());
       setReplyingTo(null);
       if (preferences.soundEffectsEnabled) playSendPopSound();
       setAiSmartReplies([]);
@@ -824,11 +948,12 @@ export function TalkRoomScreen({
       }
     } catch (err) {
       console.error(err);
-      showToast('メッセージの送信に失敗しました');
+      showToast(err instanceof Error ? err.message : 'メッセージの送信に失敗しました');
     }
   };
 
   const handleSendSticker = async (stickerId: string) => {
+    if (!assertCanCompose()) return;
     setIsStickerOpen(false);
     try {
       await sendStickerMessage({
@@ -839,19 +964,28 @@ export function TalkRoomScreen({
         replyTo: replyingTo,
         ttlSeconds: disappearingTtlSec,
       });
+      setLastSentAtMs(Date.now());
       setReplyingTo(null);
       if (preferences.soundEffectsEnabled) playSendPopSound();
     } catch (err) {
       console.error(err);
-      showToast('スタンプの送信に失敗しました');
+      showToast(err instanceof Error ? err.message : 'スタンプの送信に失敗しました');
     }
   };
 
   const handleSendImage = async (file: File) => {
+    if (!assertCanCompose()) return;
     if (!file.type.startsWith('image/')) {
       showToast('画像ファイルのみ送信できます');
       return;
     }
+    const rateBefore = evaluateImageSendRate(loadRecentImageSendTimestamps());
+    if (rateBefore.status === 'cooldown') {
+      setImageSpamBanner({ status: 'cooldown', message: rateBefore.message });
+      showToast(rateBefore.message);
+      return;
+    }
+
     setIsUploadingImage(true);
     try {
       await sendImageMessage({
@@ -862,8 +996,16 @@ export function TalkRoomScreen({
         replyTo: replyingTo,
         ttlSeconds: disappearingTtlSec,
       });
+      setLastSentAtMs(Date.now());
       setReplyingTo(null);
       if (preferences.soundEffectsEnabled) playSendPopSound();
+
+      const updatedTs = recordImageSendTimestamp();
+      const rateAfter = evaluateImageSendRate(updatedTs);
+      if (rateAfter.status === 'warning' || rateAfter.status === 'cooldown') {
+        setImageSpamBanner({ status: rateAfter.status, message: rateAfter.message });
+        showToast(rateAfter.message);
+      }
     } catch (err) {
       console.error(err);
       showToast(err instanceof Error ? err.message : '画像の送信に失敗しました');
@@ -873,6 +1015,7 @@ export function TalkRoomScreen({
   };
 
   const handleSendVoice = async (blob: Blob, durationSec: number) => {
+    if (!assertCanCompose()) return;
     setIsUploadingVoice(true);
     try {
       await sendVoiceMessage({
@@ -884,6 +1027,7 @@ export function TalkRoomScreen({
         replyTo: replyingTo,
         ttlSeconds: disappearingTtlSec,
       });
+      setLastSentAtMs(Date.now());
       setReplyingTo(null);
       if (preferences.soundEffectsEnabled) playSendPopSound();
     } catch (err) {
@@ -1129,6 +1273,19 @@ export function TalkRoomScreen({
     return map;
   }, [friendAliases, friends, messages, profile.nickname, profile.userId]);
 
+  const roomParticipantCount = useMemo(() => {
+    const discovered = collectDiscoveredUsers({
+      selfProfile: profile,
+      friends: [],
+      rooms: roomMeta ? [roomMeta] : [],
+      recentAccounts: [],
+      activeRoomMessages: messages,
+      roomPresence,
+      nowMs,
+    });
+    return discovered.filter((u) => u.userId !== AI_FRIEND_USER_ID).length;
+  }, [messages, nowMs, profile, roomMeta, roomPresence]);
+
   return (
     <div
       className={`relative h-full w-full ${activeWallpaper.bgClass} flex flex-col overflow-hidden transition-colors duration-200`}
@@ -1146,11 +1303,16 @@ export function TalkRoomScreen({
         openPollCount={openPolls.length}
         headerClass={activeWallpaper.headerClass}
         viewerIsOwner={viewerIsOwner}
+        canViewUserIds={canViewUserIds}
+        roomParticipantCount={roomParticipantCount}
+        isRoomLocked={Boolean(roomMeta?.isLocked)}
+        slowModeSec={roomMeta?.slowModeSec ?? 0}
         dmPeerId={dmPeerInfo?.userId ?? null}
         dmPeerIsOwner={dmPeerInfo?.isOwner ?? false}
         dmPeerOwnerStyle={dmPeerInfo?.ownerStyle}
         dmPeerOwnerTitle={dmPeerInfo?.ownerTitle}
         onOpenOwnerConsole={onOpenOwnerConsole}
+        onOpenRoomParticipants={onOpenRoomParticipants}
         onBack={onBack}
         onToggleSearch={() => {
           setIsSearchOpen((prev) => !prev);
@@ -1295,6 +1457,51 @@ export function TalkRoomScreen({
         </button>
       )}
 
+      {/* Active Ban or Room Lock Banner */}
+      {composerDisabledReason && (
+        <div
+          data-testid="room-restriction-banner"
+          className={`shrink-0 px-3 py-2 border-b flex items-center gap-2 z-10 text-xs font-bold ${
+            isBanActive
+              ? 'bg-red-50 border-red-200 text-red-700'
+              : 'bg-amber-50 border-amber-200 text-amber-900'
+          }`}
+        >
+          {isBanActive ? (
+            <ShieldAlert className="w-4 h-4 shrink-0 text-red-600" aria-hidden="true" />
+          ) : (
+            <Lock className="w-4 h-4 shrink-0 text-amber-600" aria-hidden="true" />
+          )}
+          <span className="flex-1 min-w-0 truncate">{composerDisabledReason}</span>
+        </div>
+      )}
+
+      {/* Image Spam Warning / Cooldown Banner */}
+      {imageSpamBanner && (
+        <div
+          data-testid="image-spam-warning-banner"
+          role="alert"
+          className={`shrink-0 px-3 py-2 border-b flex items-center justify-between gap-2 z-10 text-xs font-bold ${
+            imageSpamBanner.status === 'cooldown'
+              ? 'bg-red-50 border-red-200 text-red-700'
+              : 'bg-amber-50 border-amber-200 text-amber-900'
+          }`}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600" aria-hidden="true" />
+            <span className="leading-snug">{imageSpamBanner.message}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setImageSpamBanner(null)}
+            aria-label="警告を閉じる"
+            className="w-6 h-6 rounded-full hover:bg-black/10 flex items-center justify-center shrink-0 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
+        </div>
+      )}
+
       {/* Subtle status / error notification */}
       {(toastMessage || errorBanner) && (
         <div className="pointer-events-none absolute top-16 left-0 right-0 z-30 flex justify-center px-4">
@@ -1431,6 +1638,7 @@ export function TalkRoomScreen({
                       isHighlighted={highlightedId === msg.id || isMatchFocused}
                       isBookmarked={isMessageBookmarked(bookmarkedMessages, msg.id)}
                       viewerIsOwner={viewerIsOwner}
+                      canViewUserIds={canViewUserIds}
                       showInlineUserIds={showInlineUserIds}
                       darkTextOnBg={activeWallpaper.darkTextOnBg}
                       onSelectMessage={setSelectedMessage}
@@ -1469,6 +1677,8 @@ export function TalkRoomScreen({
       <StickerPanel
         isOpen={isStickerOpen}
         previewMode={preferences.stickerPreviewMode}
+        currentUserProfile={profile}
+        viewerIsOwner={viewerIsOwner}
         onTogglePreviewMode={() =>
           onUpdatePreferences({
             ...preferences,
@@ -1520,6 +1730,8 @@ export function TalkRoomScreen({
         scheduledMessages={roomScheduledMessages}
         enterToSend={preferences.enterToSend}
         stickerSuggestEnabled={preferences.stickerSuggestEnabled}
+        disabledReason={composerDisabledReason}
+        slowModeRemainingSec={slowModeRemainingSec}
         onChangeDisappearingTtl={setDisappearingTtlSec}
         onToggleStickerPanel={() => setIsStickerOpen((prev) => !prev)}
         onCancelReply={() => setReplyingTo(null)}
@@ -1559,12 +1771,21 @@ export function TalkRoomScreen({
           selectedMessage ? isMessageBookmarked(bookmarkedMessages, selectedMessage.id) : false
         }
         viewerIsOwner={viewerIsOwner}
+        canViewUserIds={canViewUserIds}
         knownUserNames={knownUserNames}
         onDirectDmUser={
           onDirectDmUser
             ? (uid, hint) => {
                 setSelectedMessage(null);
                 onDirectDmUser(uid, hint);
+              }
+            : undefined
+        }
+        onBanUser={
+          onBanUser
+            ? (uid, hint) => {
+                setSelectedMessage(null);
+                onBanUser(uid, hint);
               }
             : undefined
         }
