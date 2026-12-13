@@ -1597,7 +1597,7 @@ export interface NotifyIncomingParams {
   isDocumentHidden: boolean;
   isMuted: boolean;
   isKeepMemo: boolean;
-  activeTab?: 'talks' | 'friends' | 'settings';
+  activeTab?: 'talks' | 'friends' | 'voom' | 'games' | 'settings';
   hasWindowFocus?: boolean;
 }
 
@@ -1605,7 +1605,7 @@ export function isUserActivelyViewingRoom(params: {
   roomId: string;
   activeRoomId: string | null;
   isDocumentHidden: boolean;
-  activeTab?: 'talks' | 'friends' | 'settings';
+  activeTab?: 'talks' | 'friends' | 'voom' | 'games' | 'settings';
   hasWindowFocus?: boolean;
 }): boolean {
   if (params.isDocumentHidden) return false;
@@ -1637,7 +1637,7 @@ export function shouldTriggerInAppNotification(params: {
   previousSeenAtMs: number;
   isMuted: boolean;
   isKeepMemo: boolean;
-  activeTab?: 'talks' | 'friends' | 'settings';
+  activeTab?: 'talks' | 'friends' | 'voom' | 'games' | 'settings';
   hasWindowFocus?: boolean;
   isDocumentHidden?: boolean;
 }): boolean {
@@ -2992,3 +2992,305 @@ export function computeRoomStats(
     topSpeakers,
   };
 }
+
+// --- Friend Requests (Approval Flow vs Owner Privilege) ---
+
+export type FriendRequestStatus = 'pending' | 'accepted' | 'declined';
+
+export interface FriendRequestEntry {
+  requestId: string;
+  fromUserId: string;
+  fromNickname: string;
+  fromStatusMessage: string;
+  fromAvatarUrl: string;
+  fromIsOwner?: boolean;
+  fromIsVip?: boolean;
+  fromOwnerStyle?: OwnerStyleId;
+  fromOwnerTitle?: string;
+  toUserId: string;
+  toNickname: string;
+  toStatusMessage: string;
+  toAvatarUrl: string;
+  toIsOwner?: boolean;
+  toIsVip?: boolean;
+  toOwnerStyle?: OwnerStyleId;
+  toOwnerTitle?: string;
+  roomId: string;
+  status: FriendRequestStatus;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export function deriveFriendRequestId(fromUserId: string, toUserId: string): string {
+  const fromClean = fromUserId.trim().replace(/[^a-zA-Z0-9_-]/g, '');
+  const toClean = toUserId.trim().replace(/[^a-zA-Z0-9_-]/g, '');
+  const combined = `${fromClean}__${toClean}`;
+  if (combined.length > 0 && combined.length <= 128) {
+    return combined;
+  }
+  return `freq_${sha256Hex(`${fromUserId}__${toUserId}`).slice(0, 48)}`;
+}
+
+// --- LINE VOOM (Image-Only 24h Stories & Photo/Status Timeline, Strictly NO Video) ---
+
+export const VOOM_STORY_TTL_MS = 24 * 60 * 60 * 1000;
+export const MAX_VOOM_CAPTION_LENGTH = 500;
+export const MAX_VOOM_COMMENT_LENGTH = 300;
+
+export interface VoomPost {
+  postId: string;
+  kind: 'story' | 'post';
+  authorId: string;
+  authorName: string;
+  authorAvatarUrl: string;
+  authorIsOwner?: boolean;
+  authorIsVip?: boolean;
+  authorOwnerStyle?: OwnerStyleId;
+  authorOwnerTitle?: string;
+  authorOwnerEpoch?: number;
+  caption: string;
+  imageUrl: string;
+  likes: Record<string, string>;
+  commentCount: number;
+  expiresAtMs: number;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface VoomComment {
+  commentId: string;
+  postId: string;
+  authorId: string;
+  authorName: string;
+  authorAvatarUrl: string;
+  authorIsOwner?: boolean;
+  authorIsVip?: boolean;
+  authorOwnerStyle?: OwnerStyleId;
+  authorOwnerTitle?: string;
+  authorOwnerEpoch?: number;
+  text: string;
+  createdAtMs: number;
+}
+
+export function isVoomStoryActive(
+  post: Pick<VoomPost, 'kind' | 'expiresAtMs' | 'imageUrl'>,
+  nowMs: number = Date.now()
+): boolean {
+  if (post.kind !== 'story' || !post.imageUrl) return false;
+  return post.expiresAtMs === 0 || post.expiresAtMs > nowMs;
+}
+
+export interface VoomAuthorStoryGroup {
+  authorId: string;
+  authorName: string;
+  authorAvatarUrl: string;
+  authorIsOwner: boolean;
+  authorIsVip: boolean;
+  authorOwnerStyle?: OwnerStyleId;
+  authorOwnerTitle?: string;
+  stories: VoomPost[];
+  latestAtMs: number;
+}
+
+export function groupActiveVoomStoriesByAuthor(
+  posts: ReadonlyArray<VoomPost>,
+  nowMs: number = Date.now()
+): VoomAuthorStoryGroup[] {
+  const map = new Map<string, VoomAuthorStoryGroup>();
+  const activeStories = posts
+    .filter((p) => isVoomStoryActive(p, nowMs))
+    .sort((a, b) => a.createdAtMs - b.createdAtMs);
+
+  for (const story of activeStories) {
+    const existing = map.get(story.authorId);
+    if (existing) {
+      existing.stories.push(story);
+      existing.latestAtMs = Math.max(existing.latestAtMs, story.createdAtMs);
+    } else {
+      map.set(story.authorId, {
+        authorId: story.authorId,
+        authorName: story.authorName,
+        authorAvatarUrl: story.authorAvatarUrl,
+        authorIsOwner: Boolean(story.authorIsOwner),
+        authorIsVip: Boolean(story.authorIsVip),
+        authorOwnerStyle: story.authorOwnerStyle,
+        authorOwnerTitle: story.authorOwnerTitle,
+        stories: [story],
+        latestAtMs: story.createdAtMs,
+      });
+    }
+  }
+
+  return Array.from(map.values()).sort((a, b) => b.latestAtMs - a.latestAtMs);
+}
+
+export function toggleVoomLikeMap(
+  likes: Record<string, string>,
+  userId: string
+): Record<string, string> {
+  if (!userId) return likes;
+  const next = { ...likes };
+  if (next[userId]) {
+    delete next[userId];
+  } else if (Object.keys(next).length < 100) {
+    next[userId] = '❤️';
+  }
+  return next;
+}
+
+// --- Owner Server Status Monitoring & Classic Text Deletion Console ---
+
+export type ServerResourceCategory =
+  | 'room'
+  | 'message'
+  | 'voom'
+  | 'sticker'
+  | 'request'
+  | 'ban'
+  | 'user';
+
+export interface ServerResourceItem {
+  id: string;
+  category: ServerResourceCategory;
+  collectionPath: string;
+  title: string;
+  subtitle: string;
+  sizeBytes: number;
+  createdAtMs: number;
+  secondaryId?: string;
+  imageUrl?: string;
+}
+
+export interface ServerStatusCounts {
+  users: number;
+  voomPosts: number;
+  customStickers: number;
+  friendRequests: number;
+  bans: number;
+  rooms: number;
+  sampledMessages: number;
+}
+
+export interface ServerStatusSummary {
+  sampledAtMs: number;
+  counts: ServerStatusCounts;
+  estimatedTotalBytes: number;
+  loadLevel: 'healthy' | 'elevated' | 'heavy';
+  items: ServerResourceItem[];
+}
+
+export function computeServerLoadLevel(
+  counts: ServerStatusCounts,
+  estimatedTotalBytes: number
+): 'healthy' | 'elevated' | 'heavy' {
+  const totalDocs =
+    counts.users +
+    counts.voomPosts +
+    counts.customStickers +
+    counts.friendRequests +
+    counts.bans +
+    counts.rooms +
+    counts.sampledMessages;
+  if (estimatedTotalBytes >= 8 * 1024 * 1024 || totalDocs >= 600) {
+    return 'heavy';
+  }
+  if (estimatedTotalBytes >= 2 * 1024 * 1024 || totalDocs >= 180) {
+    return 'elevated';
+  }
+  return 'healthy';
+}
+
+export function formatBytesHuman(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+const CATEGORY_TAG_MAP: Record<ServerResourceCategory, string> = {
+  message: 'MSG',
+  voom: 'VOOM',
+  sticker: 'STKR',
+  room: 'ROOM',
+  request: 'REQ',
+  ban: 'BAN',
+  user: 'USER',
+};
+
+export function formatServerItemsAsClassicText(
+  items: ReadonlyArray<ServerResourceItem>,
+  summary?: Pick<ServerStatusSummary, 'sampledAtMs' | 'counts' | 'estimatedTotalBytes' | 'loadLevel'> | null
+): string {
+  const lines: string[] = [];
+  if (summary) {
+    const loadLabel =
+      summary.loadLevel === 'heavy'
+        ? 'HIGH (要注意)'
+        : summary.loadLevel === 'elevated'
+          ? 'MODERATE (やや負荷)'
+          : 'HEALTHY (安定)';
+    lines.push('=== LINELIKE SERVER AUDIT (CLASSIC TEXT VIEW) ===');
+    lines.push(
+      `STATUS: ${loadLabel} | PAYLOAD(SAMPLE): ${formatBytesHuman(summary.estimatedTotalBytes)} | SAMPLED: ${new Date(summary.sampledAtMs).toLocaleString('ja-JP')}`
+    );
+    lines.push(
+      `COUNTS: USERS=${summary.counts.users} ROOMS=${summary.counts.rooms} MSGS=${summary.counts.sampledMessages} VOOM=${summary.counts.voomPosts} STICKERS=${summary.counts.customStickers} REQ=${summary.counts.friendRequests} BANS=${summary.counts.bans}`
+    );
+    lines.push('------------------------------------------------------------');
+  }
+
+  if (items.length === 0) {
+    lines.push('(表示可能なサーバー項目はありません)');
+    return lines.join('\n');
+  }
+
+  items.forEach((item, index) => {
+    const tag = CATEGORY_TAG_MAP[item.category];
+    const dateStr = item.createdAtMs > 0 ? formatRoomListTime(item.createdAtMs) : '-';
+    const sizeStr = formatBytesHuman(item.sizeBytes).padStart(8, ' ');
+    const safeTitle = item.title.replace(/\s+/g, ' ').slice(0, 48);
+    const safeSub = item.subtitle.replace(/\s+/g, ' ').slice(0, 56);
+    lines.push(
+      `${String(index + 1).padStart(3, '0')} [${tag.padEnd(4, ' ')}] ${sizeStr} | ${dateStr.padEnd(7, ' ')} | ${item.collectionPath}/${item.id} | ${safeTitle} :: ${safeSub}`
+    );
+  });
+
+  return lines.join('\n');
+}
+
+// --- Split Bill Convenience Tool ---
+
+export type SplitBillRounding = 'ceil_100' | 'ceil_10' | 'exact';
+
+export function calculateSplitBill(params: {
+  totalYen: number;
+  peopleCount: number;
+  rounding?: SplitBillRounding;
+}): {
+  perPersonYen: number;
+  totalCollectedYen: number;
+  remainderYen: number;
+} {
+  const total = Math.max(0, Math.round(Number(params.totalYen) || 0));
+  const people = Math.max(1, Math.min(100, Math.round(Number(params.peopleCount) || 1)));
+  const mode = params.rounding ?? 'ceil_100';
+
+  if (total === 0) {
+    return { perPersonYen: 0, totalCollectedYen: 0, remainderYen: 0 };
+  }
+
+  let perPerson = Math.ceil(total / people);
+  if (mode === 'ceil_100') {
+    perPerson = Math.ceil(total / people / 100) * 100;
+  } else if (mode === 'ceil_10') {
+    perPerson = Math.ceil(total / people / 10) * 10;
+  }
+
+  const totalCollectedYen = perPerson * people;
+  return {
+    perPersonYen: perPerson,
+    totalCollectedYen,
+    remainderYen: Math.max(0, totalCollectedYen - total),
+  };
+}
+

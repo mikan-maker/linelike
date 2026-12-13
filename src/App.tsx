@@ -5,6 +5,7 @@ import { BottomTabBar, type HomeTab } from './components/BottomTabBar';
 import { CreateGroupModal } from './components/CreateGroupModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { FriendsTab } from './components/FriendsTab';
+import { MiniGamesHub } from './components/MiniGamesHub';
 import { NicknameModal } from './components/NicknameModal';
 import { NotificationBanner, type ActiveInAppBanner } from './components/NotificationBanner';
 import { NotificationsInboxModal } from './components/NotificationsInboxModal';
@@ -16,28 +17,36 @@ import { QuickSwitcherModal } from './components/QuickSwitcherModal';
 import { SettingsTab } from './components/SettingsTab';
 import { TalkRoomScreen } from './components/TalkRoomScreen';
 import { TalksTab } from './components/TalksTab';
+import { VoomTab } from './components/VoomTab';
 import { setCustomStickerResolver, setCustomStickersRegistry } from './data/stickers';
 import {
+  acceptFriendRequest,
   addFriendById,
   banUserAccount,
+  cancelFriendRequest,
   createGroupRoom,
   createScheduledMessage,
+  declineFriendRequest,
   deleteScheduledMessage,
   ensureRoomExists,
   fetchCustomStickerById,
   fetchUserProfileById,
   forwardMessageToRoom,
   saveUserPushSubscription,
+  sendFriendRequest,
   sendOwnerAnnouncement,
   sendTextMessage,
   subscribeToAllBans,
   subscribeToAllRegisteredUsers,
   subscribeToCustomStickers,
   subscribeToFriends,
+  subscribeToIncomingFriendRequests,
   subscribeToMyRooms,
+  subscribeToOutgoingFriendRequests,
   subscribeToRoomMessages,
   subscribeToScheduledMessages,
   subscribeToUserBan,
+  subscribeToVoomPosts,
   syncUserProfileToCloud,
   toggleRoomPinned,
   unbanUserAccount,
@@ -64,6 +73,7 @@ import {
   isEffectiveOwner,
   isKeepMemoRoom,
   isRoomUnread,
+  isVoomStoryActive,
   loadBookmarkedMessages,
   loadChatPreferences,
   loadFavoriteFriendIds,
@@ -98,12 +108,14 @@ import {
   type ChatPreferences,
   type ChatUserProfile,
   type FriendEntry,
+  type FriendRequestEntry,
   type OwnerPreferences,
   type RoomPresenceEntry,
   type RoomSummary,
   type ScheduledMessage,
   type UserBanRecord,
   type VipPreferences,
+  type VoomPost,
 } from './utils/chatLogic';
 import {
   getNotificationPermissionState,
@@ -197,6 +209,9 @@ function ChatAppContent() {
     return storedVip;
   });
   const [allRegisteredUsers, setAllRegisteredUsers] = useState<ChatUserProfile[]>([]);
+  const [incomingRequests, setIncomingRequests] = useState<FriendRequestEntry[]>([]);
+  const [outgoingRequests, setOutgoingRequests] = useState<FriendRequestEntry[]>([]);
+  const [voomPosts, setVoomPosts] = useState<VoomPost[]>([]);
   const [activeRoomMessages, setActiveRoomMessages] = useState<ChatMessage[]>([]);
   const [activeRoomPresence, setActiveRoomPresence] = useState<RoomPresenceEntry[]>([]);
   const [activeRoomSummary, setActiveRoomSummary] = useState<RoomSummary | null>(null);
@@ -344,6 +359,14 @@ function ChatAppContent() {
       (err) => console.warn('Global directory sync error:', err)
     );
 
+    const unsubIncomingReq = subscribeToIncomingFriendRequests(userProfile.userId, (list) => {
+      if (active) setIncomingRequests(list);
+    });
+
+    const unsubOutgoingReq = subscribeToOutgoingFriendRequests(userProfile.userId, (list) => {
+      if (active) setOutgoingRequests(list);
+    });
+
     return () => {
       active = false;
       document.removeEventListener('visibilitychange', handleVisibilityResync);
@@ -352,6 +375,8 @@ function ChatAppContent() {
       unsubScheduled();
       unsubMyBan();
       unsubAllUsers();
+      unsubIncomingReq();
+      unsubOutgoingReq();
     };
   }, [userProfile]);
 
@@ -387,14 +412,18 @@ function ChatAppContent() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [userProfile]);
 
-  // Subscribe globally to server-stored custom stickers ("みんなのスタンプ")
+  // Subscribe globally to server-stored custom stickers & LINE VOOM (image-only)
   useEffect(() => {
     setCustomStickerResolver(fetchCustomStickerById);
     const unsubCustomStickers = subscribeToCustomStickers((list) => {
       setCustomStickersRegistry(list);
     });
+    const unsubVoom = subscribeToVoomPosts((list) => {
+      setVoomPosts(list);
+    });
     return () => {
       unsubCustomStickers();
+      unsubVoom();
     };
   }, []);
 
@@ -679,20 +708,43 @@ function ChatAppContent() {
       return;
     }
 
-    void addFriendById(userProfile, inviteId)
-      .then((friend) => {
-        setActiveRoom({
-          roomId: friend.roomId,
-          name: friend.nickname,
-          type: 'dm',
+    const isInviterOwner =
+      ownerPrefs.isOwner && ownerPrefs.ownerEpoch === CURRENT_OWNER_EPOCH;
+
+    if (isInviterOwner) {
+      void addFriendById(userProfile, inviteId)
+        .then((friend) => {
+          setActiveRoom({
+            roomId: friend.roomId,
+            name: friend.nickname,
+            type: 'dm',
+          });
+          setGlobalToast(`${friend.nickname} さんを即追加しました`);
+        })
+        .catch((err) => {
+          setActiveTab('friends');
+          setGlobalToast(err instanceof Error ? err.message : '友達追加に失敗しました');
         });
-        setGlobalToast(`${friend.nickname} さんを友達に追加しました`);
-      })
-      .catch((err) => {
-        setActiveTab('friends');
-        setGlobalToast(err instanceof Error ? err.message : '友達追加に失敗しました');
-      });
-  }, [pendingInviteId, userProfile]);
+    } else {
+      void fetchUserProfileById(inviteId)
+        .then(async (target) => {
+          if (!target) {
+            throw new Error('招待元のユーザーが見つかりません');
+          }
+          const res = await sendFriendRequest(userProfile, target);
+          setActiveTab('friends');
+          setGlobalToast(
+            res.status === 'accepted'
+              ? `${target.nickname} さんと相互承認で友達になりました`
+              : `${target.nickname} さんにフレンド申請を送りました`
+          );
+        })
+        .catch((err) => {
+          setActiveTab('friends');
+          setGlobalToast(err instanceof Error ? err.message : 'フレンド申請に失敗しました');
+        });
+    }
+  }, [ownerPrefs.isOwner, ownerPrefs.ownerEpoch, pendingInviteId, userProfile]);
 
   const handleOnboardingComplete = async (nickname: string) => {
     const profile = saveUserProfile(nickname);
@@ -1157,6 +1209,11 @@ function ChatAppContent() {
     return computeTotalUnreadCount(rooms, userProfile.userId, roomReadMap, unreadCountsByRoom);
   }, [roomReadMap, rooms, unreadCountsByRoom, userProfile]);
 
+  const activeVoomStoryCount = useMemo(
+    () => voomPosts.filter((p) => isVoomStoryActive(p)).length,
+    [voomPosts]
+  );
+
   useEffect(() => {
     void updateAppBadge(unreadTalkCount);
   }, [unreadTalkCount]);
@@ -1196,6 +1253,8 @@ function ChatAppContent() {
     });
   };
 
+  const isWideWorkspaceTab = !activeRoom && (activeTab === 'voom' || activeTab === 'games');
+
   // Mobile/iPad Safari keyboard-safe height on narrow screens
   const mobileHeightStyle =
     viewportHeight && window.innerWidth < 768
@@ -1222,12 +1281,16 @@ function ChatAppContent() {
         </div>
       )}
 
-      {/* Left Pane: Sidebar (Always visible on md+, hidden on mobile when a room is open) */}
+      {/* Left Pane / Full Workspace for VOOM & Games when no chat room is open */}
       <aside
         aria-label="ホームナビゲーションと一覧"
-        className={`w-full md:w-[340px] lg:w-[360px] md:border-r md:border-slate-200 bg-white flex-col shrink-0 h-full overflow-hidden ${
-          activeRoom ? 'hidden md:flex' : 'flex'
-        }`}
+        className={`${
+          isWideWorkspaceTab
+            ? 'w-full flex'
+            : `w-full md:w-[340px] lg:w-[360px] md:border-r md:border-slate-200 ${
+                activeRoom ? 'hidden md:flex' : 'flex'
+              }`
+        } bg-white flex-col shrink-0 h-full overflow-hidden`}
       >
         {activeTab === 'talks' && (
           <TalksTab
@@ -1275,6 +1338,8 @@ function ChatAppContent() {
             profile={userProfile}
             friends={friends}
             allUsers={allRegisteredUsers}
+            incomingRequests={incomingRequests}
+            outgoingRequests={outgoingRequests}
             favoriteFriendIds={favoriteFriendIds}
             friendAliases={friendAliases}
             viewerIsOwner={viewerIsOwner}
@@ -1285,12 +1350,120 @@ function ChatAppContent() {
               const friend = await addFriendById(userProfile, targetId);
               setGlobalToast(`${friend.nickname} さんを追加しました`);
             }}
+            onSendFriendRequest={async (targetUser) => {
+              const res = await sendFriendRequest(userProfile, {
+                userId: targetUser.userId,
+                nickname: targetUser.nickname,
+                statusMessage: targetUser.statusMessage,
+                avatarUrl: targetUser.avatarUrl,
+                isOwner: targetUser.isOwner,
+                isVip: targetUser.isVip,
+                ownerStyle: targetUser.ownerStyle,
+                ownerTitle: targetUser.ownerTitle,
+              });
+              setGlobalToast(
+                res.status === 'accepted'
+                  ? `${targetUser.nickname} さんと友達になりました`
+                  : `${targetUser.nickname} さんにフレンド申請を送りました`
+              );
+            }}
+            onAcceptFriendRequest={async (req) => {
+              const friend = await acceptFriendRequest(req, userProfile);
+              setGlobalToast(`${friend.nickname} さんのフレンド申請を承認しました`);
+            }}
+            onDeclineFriendRequest={async (req) => {
+              await declineFriendRequest(req.requestId);
+              setGlobalToast(`${req.fromNickname} さんの申請を辞退しました`);
+            }}
+            onCancelFriendRequest={async (req) => {
+              await cancelFriendRequest(req.requestId);
+              setGlobalToast('フレンド申請を取り消しました');
+            }}
             onOpenFriendDm={(friend) => void handleOpenFriendDm(friend)}
             onOpenDirectDm={(uid, hint) => void handleOpenDirectDmByUserId(uid, hint)}
             onToggleFavoriteFriend={handleToggleFavoriteFriend}
             onSaveFriendAlias={handleSaveFriendAlias}
             onOpenKeepMemo={() => void handleOpenKeepMemo()}
             onOpenQrModal={() => setIsQrModalOpen(true)}
+          />
+        )}
+
+        {activeTab === 'voom' && (
+          <VoomTab
+            profile={userProfile}
+            posts={voomPosts}
+            rooms={rooms}
+            viewerIsOwner={viewerIsOwner}
+            onToast={setGlobalToast}
+            onSharePostToRoom={async (targetRoom, post) => {
+              if (post.imageUrl) {
+                await forwardMessageToRoom({
+                  targetRoomId: targetRoom.roomId,
+                  targetRoomName: targetRoom.name,
+                  targetRoomType: targetRoom.type,
+                  targetMemberIds: targetRoom.memberIds,
+                  senderProfile: userProfile,
+                  sourceMessage: {
+                    id: post.postId,
+                    roomId: targetRoom.roomId,
+                    senderId: userProfile.userId,
+                    senderName: userProfile.nickname,
+                    senderAvatarUrl: userProfile.avatarUrl,
+                    type: 'image',
+                    text: '',
+                    imageUrl: post.imageUrl,
+                    stickerId: '',
+                    audioUrl: '',
+                    audioDurationSec: 0,
+                    ttlSeconds: 0,
+                    expireAtMs: 0,
+                    replyTo: null,
+                    reactions: {},
+                    readBy: [userProfile.userId],
+                    createdAtMs: Date.now(),
+                    updatedAtMs: Date.now(),
+                  },
+                });
+              }
+              const captionLine = post.caption
+                ? `📸 【VOOM共有: ${post.authorName}】\n${post.caption}`
+                : `📸 【VOOM共有: ${post.authorName}】の投稿`;
+              await sendTextMessage({
+                roomDocId: targetRoom.roomId,
+                roomName: targetRoom.name,
+                senderProfile: userProfile,
+                text: captionLine,
+              });
+              setGlobalToast(`「${targetRoom.name}」にVOOM投稿を共有しました`);
+            }}
+          />
+        )}
+
+        {activeTab === 'games' && (
+          <MiniGamesHub
+            activeRoomName={activeRoom?.name ?? rooms[0]?.name ?? 'Keepメモ'}
+            onShareScoreToChat={async (summaryText) => {
+              const target = activeRoom ?? rooms[0];
+              if (target) {
+                await sendTextMessage({
+                  roomDocId: target.roomId,
+                  roomName: target.name,
+                  senderProfile: userProfile,
+                  text: summaryText,
+                });
+                setGlobalToast(`「${target.name}」にスコアを送信しました`);
+              } else {
+                const keepId = deriveKeepMemoRoomId(userProfile.userId);
+                await ensureRoomExists(keepId, 'Keepメモ', 'dm', [userProfile.userId]);
+                await sendTextMessage({
+                  roomDocId: keepId,
+                  roomName: 'Keepメモ',
+                  senderProfile: userProfile,
+                  text: summaryText,
+                });
+                setGlobalToast('Keepメモにスコアを保存しました');
+              }
+            }}
           />
         )}
 
@@ -1323,6 +1496,8 @@ function ChatAppContent() {
           activeTab={activeTab}
           unreadTalkCount={unreadTalkCount}
           friendCount={friends.length}
+          incomingRequestCount={incomingRequests.length}
+          voomCount={activeVoomStoryCount}
           onSelectTab={setActiveTab}
         />
       </aside>
@@ -1331,7 +1506,7 @@ function ChatAppContent() {
       <section
         aria-label="トーク表示エリア"
         className={`flex-1 min-w-0 h-full flex-col overflow-hidden bg-[#7494C0] ${
-          activeRoom ? 'flex' : 'hidden md:flex'
+          activeRoom ? 'flex' : isWideWorkspaceTab ? 'hidden' : 'hidden md:flex'
         }`}
       >
         {activeRoom ? (

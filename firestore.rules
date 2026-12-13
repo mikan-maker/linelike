@@ -8,7 +8,7 @@ service cloud.firestore {
     }
 
     function isValidId(id) {
-      return id is string && id.size() >= 1 && id.size() <= 64 && id.matches('^[a-zA-Z0-9_-]+$');
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_-]+$');
     }
 
     function incoming() {
@@ -327,9 +327,111 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidFriendRequest(data) {
+      return data.keys().hasAll([
+          'requestId', 'scope', 'fromUserId', 'fromNickname', 'fromStatusMessage', 'fromAvatarUrl',
+          'toUserId', 'toNickname', 'toStatusMessage', 'toAvatarUrl',
+          'roomId', 'status', 'createdAtMs', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'requestId', 'scope', 'fromUserId', 'fromNickname', 'fromStatusMessage', 'fromAvatarUrl',
+          'fromIsOwner', 'fromIsVip', 'fromOwnerStyle', 'fromOwnerTitle',
+          'toUserId', 'toNickname', 'toStatusMessage', 'toAvatarUrl',
+          'toIsOwner', 'toIsVip', 'toOwnerStyle', 'toOwnerTitle',
+          'roomId', 'status', 'createdAtMs', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.requestId)
+        && data.scope == 'global'
+        && isValidId(data.fromUserId)
+        && isValidId(data.toUserId)
+        && data.fromUserId != data.toUserId
+        && data.fromNickname is string && data.fromNickname.size() >= 1 && data.fromNickname.size() <= 40
+        && data.fromStatusMessage is string && data.fromStatusMessage.size() <= 100
+        && data.fromAvatarUrl is string && data.fromAvatarUrl.size() <= 180000
+        && (!('fromIsOwner' in data) || data.fromIsOwner is bool)
+        && (!('fromIsVip' in data) || data.fromIsVip is bool)
+        && (!('fromOwnerStyle' in data) || (data.fromOwnerStyle is string && data.fromOwnerStyle.size() <= 32))
+        && (!('fromOwnerTitle' in data) || (data.fromOwnerTitle is string && data.fromOwnerTitle.size() <= 24))
+        && data.toNickname is string && data.toNickname.size() >= 1 && data.toNickname.size() <= 40
+        && data.toStatusMessage is string && data.toStatusMessage.size() <= 100
+        && data.toAvatarUrl is string && data.toAvatarUrl.size() <= 180000
+        && (!('toIsOwner' in data) || data.toIsOwner is bool)
+        && (!('toIsVip' in data) || data.toIsVip is bool)
+        && (!('toOwnerStyle' in data) || (data.toOwnerStyle is string && data.toOwnerStyle.size() <= 32))
+        && (!('toOwnerTitle' in data) || (data.toOwnerTitle is string && data.toOwnerTitle.size() <= 24))
+        && isValidId(data.roomId)
+        && data.status in ['pending', 'accepted', 'declined']
+        && data.createdAtMs is number && data.createdAtMs >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidVoomPost(data) {
+      return data.keys().hasAll([
+          'postId', 'scope', 'kind', 'authorId', 'authorName', 'authorAvatarUrl',
+          'caption', 'imageUrl', 'likes', 'commentCount', 'expiresAtMs', 'createdAtMs',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'postId', 'scope', 'kind', 'authorId', 'authorName', 'authorAvatarUrl',
+          'authorIsOwner', 'authorIsVip', 'authorOwnerStyle', 'authorOwnerTitle', 'authorOwnerEpoch',
+          'caption', 'imageUrl', 'likes', 'commentCount', 'expiresAtMs', 'createdAtMs',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.postId)
+        && data.scope == 'global'
+        && data.kind in ['story', 'post']
+        && isValidId(data.authorId)
+        && data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 40
+        && data.authorAvatarUrl is string && data.authorAvatarUrl.size() <= 180000
+        && (!('authorIsOwner' in data) || data.authorIsOwner is bool)
+        && (!('authorIsVip' in data) || data.authorIsVip is bool)
+        && (!('authorOwnerStyle' in data) || (data.authorOwnerStyle is string && data.authorOwnerStyle.size() <= 32))
+        && (!('authorOwnerTitle' in data) || (data.authorOwnerTitle is string && data.authorOwnerTitle.size() <= 24))
+        && (!('authorOwnerEpoch' in data) || (data.authorOwnerEpoch is number && data.authorOwnerEpoch >= 0 && data.authorOwnerEpoch <= 1000))
+        && data.caption is string && data.caption.size() <= 500
+        && data.imageUrl is string && data.imageUrl.size() <= 350000
+        && (data.imageUrl.size() == 0 || data.imageUrl.matches('^(https://|data:image/).*'))
+        && (
+          (data.kind == 'story' && data.imageUrl.size() >= 1) ||
+          (data.kind == 'post' && (data.imageUrl.size() >= 1 || data.caption.size() >= 1))
+        )
+        && data.likes is map && data.likes.size() <= 100
+        && data.commentCount is number && data.commentCount >= 0 && data.commentCount <= 10000
+        && data.expiresAtMs is number && data.expiresAtMs >= 0
+        && data.createdAtMs is number && data.createdAtMs >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidVoomComment(data) {
+      return data.keys().hasAll([
+          'commentId', 'postId', 'authorId', 'authorName', 'authorAvatarUrl',
+          'text', 'createdAtMs', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'commentId', 'postId', 'authorId', 'authorName', 'authorAvatarUrl',
+          'authorIsOwner', 'authorIsVip', 'authorOwnerStyle', 'authorOwnerTitle', 'authorOwnerEpoch',
+          'text', 'createdAtMs', 'createdAt'
+        ])
+        && isValidId(data.commentId)
+        && isValidId(data.postId)
+        && isValidId(data.authorId)
+        && data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 40
+        && data.authorAvatarUrl is string && data.authorAvatarUrl.size() <= 180000
+        && (!('authorIsOwner' in data) || data.authorIsOwner is bool)
+        && (!('authorIsVip' in data) || data.authorIsVip is bool)
+        && (!('authorOwnerStyle' in data) || (data.authorOwnerStyle is string && data.authorOwnerStyle.size() <= 32))
+        && (!('authorOwnerTitle' in data) || (data.authorOwnerTitle is string && data.authorOwnerTitle.size() <= 24))
+        && (!('authorOwnerEpoch' in data) || (data.authorOwnerEpoch is number && data.authorOwnerEpoch >= 0 && data.authorOwnerEpoch <= 1000))
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 300
+        && data.createdAtMs is number && data.createdAtMs >= 0
+        && data.createdAt is timestamp;
+    }
+
     match /users/{userId} {
       allow get: if isValidId(userId);
-      allow list: if isValidId(resource.data.userId);
+      allow list: if resource.data.userId >= '';
 
       allow create: if isValidId(userId)
         && isValidUserProfile(incoming())
@@ -344,7 +446,7 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['nickname', 'statusMessage', 'avatarUrl', 'isOwner', 'isVip', 'ownerStyle', 'ownerTitle', 'ownerEpoch', 'updatedAt']);
 
-      allow delete: if false;
+      allow delete: if isValidId(userId);
 
       match /friends/{friendId} {
         allow get: if isValidId(userId) && isValidId(friendId);
@@ -461,7 +563,7 @@ service cloud.firestore {
           'updatedAt'
         ]);
 
-      allow delete: if false;
+      allow delete: if isValidId(roomId);
 
       match /messages/{messageId} {
         allow get: if isValidId(roomId) && isValidId(messageId);
@@ -729,6 +831,91 @@ service cloud.firestore {
         ]);
 
       allow delete: if isValidId(userId);
+    }
+
+    match /friendRequests/{requestId} {
+      allow get: if isValidId(requestId);
+      allow list: if resource.data.scope == 'global'
+        || (resource.data.toUserId is string && resource.data.toUserId >= '')
+        || (resource.data.fromUserId is string && resource.data.fromUserId >= '');
+
+      allow create: if isValidId(requestId)
+        && isValidFriendRequest(incoming())
+        && incoming().requestId == requestId
+        && incoming().scope == 'global'
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/users/$(incoming().fromUserId))
+        && exists(/databases/$(database)/documents/users/$(incoming().toUserId));
+
+      allow update: if isValidId(requestId)
+        && isValidFriendRequest(incoming())
+        && incoming().requestId == existing().requestId
+        && incoming().scope == existing().scope
+        && incoming().fromUserId == existing().fromUserId
+        && incoming().toUserId == existing().toUserId
+        && incoming().roomId == existing().roomId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'fromNickname', 'fromStatusMessage', 'fromAvatarUrl',
+          'fromIsOwner', 'fromIsVip', 'fromOwnerStyle', 'fromOwnerTitle',
+          'toNickname', 'toStatusMessage', 'toAvatarUrl',
+          'toIsOwner', 'toIsVip', 'toOwnerStyle', 'toOwnerTitle',
+          'updatedAt'
+        ]);
+
+      allow delete: if isValidId(requestId);
+    }
+
+    match /voomPosts/{postId} {
+      allow get: if isValidId(postId);
+      allow list: if resource.data.scope == 'global';
+
+      allow create: if isValidId(postId)
+        && isValidVoomPost(incoming())
+        && incoming().postId == postId
+        && incoming().scope == 'global'
+        && incoming().likes.size() == 0
+        && incoming().commentCount == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(postId)
+        && isValidVoomPost(incoming())
+        && incoming().postId == existing().postId
+        && incoming().scope == existing().scope
+        && incoming().kind == existing().kind
+        && incoming().authorId == existing().authorId
+        && incoming().imageUrl == existing().imageUrl
+        && incoming().caption == existing().caption
+        && incoming().expiresAtMs == existing().expiresAtMs
+        && incoming().createdAtMs == existing().createdAtMs
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['likes', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['commentCount', 'updatedAt'])
+        );
+
+      allow delete: if isValidId(postId);
+
+      match /comments/{commentId} {
+        allow get: if isValidId(postId) && isValidId(commentId);
+        allow list: if isValidId(postId) && resource.data.postId == postId;
+
+        allow create: if isValidId(postId)
+          && isValidId(commentId)
+          && isValidVoomComment(incoming())
+          && incoming().commentId == commentId
+          && incoming().postId == postId
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/voomPosts/$(postId));
+
+        allow update: if false;
+        allow delete: if isValidId(postId) && isValidId(commentId);
+      }
     }
   }
 }

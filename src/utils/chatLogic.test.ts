@@ -11,16 +11,19 @@ import {
   buildRoomShareUrl,
   buildRoomSummaryPrompt,
   buildTranslatePrompt,
+  calculateSplitBill,
   CHAT_WALLPAPERS,
   collectDiscoveredUsers,
   computeBanUntilMs,
   computePollResults,
   computeRoomStats,
+  computeServerLoadLevel,
   computeTotalUnreadCount,
   countUnreadMessagesInRoom,
   CURRENT_OWNER_EPOCH,
   DEFAULT_CHAT_PREFERENCES,
   deriveDmRoomId,
+  deriveFriendRequestId,
   deriveKeepMemoRoomId,
   deriveRoomDocId,
   evaluateImageSendRate,
@@ -35,6 +38,7 @@ import {
   findFirstUnreadMessageId,
   findMatchingMessageIds,
   formatBanRemaining,
+  formatBytesHuman,
   formatCallDuration,
   formatChecklistLine,
   formatDateSeparator,
@@ -42,6 +46,7 @@ import {
   formatRelativeActiveTime,
   formatRemainingCountdown,
   formatRoomListTime,
+  formatServerItemsAsClassicText,
   formatTranscriptText,
   getAvatarInfo,
   getInviteUserIdFromSearch,
@@ -51,6 +56,7 @@ import {
   getRoomNameFromSearch,
   getUnreadIncomingMessageIds,
   getWallpaperTheme,
+  groupActiveVoomStoriesByAuthor,
   isEffectiveOwner,
   isKeepMemoRoom,
   isMessageBookmarked,
@@ -58,6 +64,7 @@ import {
   isMessageExpired,
   isRoomUnread,
   isUserBanActive,
+  isVoomStoryActive,
   loadBookmarkedMessages,
   loadChatPreferences,
   loadNotificationHistory,
@@ -84,6 +91,7 @@ import {
   toggleChecklistLineAtIndex,
   togglePollVote,
   toggleReactionMap,
+  toggleVoomLikeMap,
   validateOutgoingText,
   verifyOwnerPassword,
   verifyVipPassword,
@@ -1218,6 +1226,169 @@ test('global linelike directory, VIP immutability/filters, rich text, slash comm
   assert.equal(stats.activeSendersCount, 2);
   assert.equal(stats.topSpeakers[0].count, 2);
 });
+
+test('Friend requests, Image-Only VOOM, Owner Server Status + Classic Text Dump, Split Bill, and VOOM/Games notifications', () => {
+  // Friend request ID derivation (directional)
+  const reqAB = deriveFriendRequestId('u_alice', 'u_bob');
+  const reqBA = deriveFriendRequestId('u_bob', 'u_alice');
+  assert.notEqual(reqAB, reqBA);
+  assert.match(reqAB, /^[a-zA-Z0-9_-]{1,128}$/);
+
+  const longReq = deriveFriendRequestId('u_' + 'a'.repeat(80), 'u_' + 'b'.repeat(80));
+  assert.equal(longReq.startsWith('freq_'), true);
+  assert.equal(longReq.length <= 128, true);
+
+  // VOOM image-only stories & TTL filtering
+  const now = 1_700_000_000_000;
+  assert.equal(isVoomStoryActive({ kind: 'post', expiresAtMs: 0, imageUrl: 'https://img/a.jpg' }, now), false);
+  assert.equal(isVoomStoryActive({ kind: 'story', expiresAtMs: now + 10_000, imageUrl: '' }, now), false);
+  assert.equal(isVoomStoryActive({ kind: 'story', expiresAtMs: now - 1, imageUrl: 'https://img/a.jpg' }, now), false);
+  assert.equal(isVoomStoryActive({ kind: 'story', expiresAtMs: now + 60_000, imageUrl: 'https://img/a.jpg' }, now), true);
+
+  const grouped = groupActiveVoomStoriesByAuthor(
+    [
+      {
+        postId: 'st1',
+        kind: 'story',
+        authorId: 'u1',
+        authorName: '花子',
+        authorAvatarUrl: '',
+        caption: 'おはよう',
+        imageUrl: 'https://img/1.jpg',
+        likes: {},
+        commentCount: 0,
+        expiresAtMs: now + 5000,
+        createdAtMs: now - 2000,
+        updatedAtMs: now - 2000,
+      },
+      {
+        postId: 'st2',
+        kind: 'story',
+        authorId: 'u1',
+        authorName: '花子',
+        authorAvatarUrl: '',
+        caption: 'ランチ',
+        imageUrl: 'https://img/2.jpg',
+        likes: {},
+        commentCount: 0,
+        expiresAtMs: now + 8000,
+        createdAtMs: now - 500,
+        updatedAtMs: now - 500,
+      },
+      {
+        postId: 'st_expired',
+        kind: 'story',
+        authorId: 'u2',
+        authorName: '期限切れ太郎',
+        authorAvatarUrl: '',
+        caption: '',
+        imageUrl: 'https://img/3.jpg',
+        likes: {},
+        commentCount: 0,
+        expiresAtMs: now - 10,
+        createdAtMs: now - 90_000,
+        updatedAtMs: now - 90_000,
+      },
+    ],
+    now
+  );
+  assert.equal(grouped.length, 1);
+  assert.equal(grouped[0].stories.length, 2);
+  assert.equal(grouped[0].stories[0].postId, 'st1');
+
+  const liked = toggleVoomLikeMap({}, 'u_me');
+  assert.equal(liked['u_me'], '❤️');
+  assert.deepEqual(toggleVoomLikeMap(liked, 'u_me'), {});
+
+  // Server monitoring helpers + Classic Text View formatter
+  assert.equal(formatBytesHuman(0), '0 B');
+  assert.equal(formatBytesHuman(512), '512 B');
+  assert.equal(formatBytesHuman(2048), '2.0 KB');
+  assert.equal(formatBytesHuman(2 * 1024 * 1024), '2.00 MB');
+
+  const counts = {
+    users: 5,
+    voomPosts: 2,
+    customStickers: 1,
+    friendRequests: 1,
+    bans: 0,
+    rooms: 2,
+    sampledMessages: 10,
+  };
+  assert.equal(computeServerLoadLevel(counts, 50_000), 'healthy');
+  assert.equal(computeServerLoadLevel(counts, 3 * 1024 * 1024), 'elevated');
+  assert.equal(computeServerLoadLevel(counts, 9 * 1024 * 1024), 'heavy');
+
+  const classicDump = formatServerItemsAsClassicText(
+    [
+      {
+        id: 'voom_1',
+        category: 'voom',
+        collectionPath: 'voomPosts',
+        title: '[VOOM投稿] 花子',
+        subtitle: '写真テスト',
+        sizeBytes: 4096,
+        createdAtMs: now,
+      },
+    ],
+    {
+      sampledAtMs: now,
+      counts,
+      estimatedTotalBytes: 4096,
+      loadLevel: 'healthy',
+    }
+  );
+  assert.equal(classicDump.includes('LINELIKE SERVER AUDIT (CLASSIC TEXT VIEW)'), true);
+  assert.equal(classicDump.includes('voomPosts/voom_1'), true);
+  assert.equal(classicDump.includes('STATUS: HEALTHY'), true);
+
+  // Split bill calculator
+  assert.deepEqual(calculateSplitBill({ totalYen: 10000, peopleCount: 3, rounding: 'ceil_100' }), {
+    perPersonYen: 3400,
+    totalCollectedYen: 10200,
+    remainderYen: 200,
+  });
+  assert.deepEqual(calculateSplitBill({ totalYen: 1000, peopleCount: 3, rounding: 'exact' }), {
+    perPersonYen: 334,
+    totalCollectedYen: 1002,
+    remainderYen: 2,
+  });
+
+  // Widened activeTab triggers notifications when browsing voom or games tabs
+  assert.equal(
+    shouldTriggerInAppNotification({
+      roomId: 'r1',
+      activeRoomId: 'r1',
+      lastSenderId: 'u_friend',
+      myUserId: 'u_me',
+      lastMessageAtMs: 5000,
+      previousSeenAtMs: 1000,
+      isMuted: false,
+      isKeepMemo: false,
+      activeTab: 'voom',
+      hasWindowFocus: true,
+      isDocumentHidden: false,
+    }),
+    true
+  );
+  assert.equal(
+    shouldTriggerInAppNotification({
+      roomId: 'r1',
+      activeRoomId: 'r1',
+      lastSenderId: 'u_friend',
+      myUserId: 'u_me',
+      lastMessageAtMs: 5000,
+      previousSeenAtMs: 1000,
+      isMuted: false,
+      isKeepMemo: false,
+      activeTab: 'games',
+      hasWindowFocus: true,
+      isDocumentHidden: false,
+    }),
+    true
+  );
+});
+
 
 
 

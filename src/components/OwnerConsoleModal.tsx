@@ -5,18 +5,24 @@ import {
   Clock,
   Copy,
   Crown,
+  Database,
   Download,
   Eye,
   EyeOff,
+  FileText,
   Hash,
+  LayoutGrid,
   Lock,
   Megaphone,
   MessageCircle,
+  RefreshCw,
   Search,
+  Server,
   ShieldAlert,
   ShieldCheck,
   ShieldOff,
   Sparkles,
+  Trash2,
   Unlock,
   UserCheck,
   UserPlus,
@@ -31,7 +37,9 @@ import {
   deriveDmRoomId,
   deriveRoomDocId,
   formatBanRemaining,
+  formatBytesHuman,
   formatRoomListTime,
+  formatServerItemsAsClassicText,
   isUserBanActive,
   loadRecentAccounts,
   OWNER_STYLES,
@@ -45,13 +53,33 @@ import {
   type OwnerStyleId,
   type RoomPresenceEntry,
   type RoomSummary,
+  type ServerResourceCategory,
+  type ServerResourceItem,
+  type ServerStatusSummary,
   type UserBanRecord,
 } from '../utils/chatLogic';
-import { fetchMultipleUserProfiles, fetchUserProfileById } from '../services/chatService';
+import {
+  cancelFriendRequest,
+  deleteCustomSticker,
+  deleteServerRoomWithMessages,
+  deleteUserProfileDoc,
+  deleteVoomPost,
+  fetchMultipleUserProfiles,
+  fetchOwnerServerSnapshot,
+  fetchUserProfileById,
+  unbanUserAccount,
+  unsendMessage,
+} from '../services/chatService';
 import { Avatar } from './Avatar';
 import { OwnerBadgeChip, OwnerName } from './OwnerBadge';
 
-export type OwnerConsoleTab = 'participants' | 'users' | 'bans' | 'rooms' | 'style';
+export type OwnerConsoleTab =
+  | 'participants'
+  | 'users'
+  | 'bans'
+  | 'rooms'
+  | 'server'
+  | 'style';
 
 interface OwnerConsoleModalProps {
   isOpen: boolean;
@@ -138,6 +166,16 @@ export function OwnerConsoleModal({
   const [consoleToast, setConsoleToast] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
+  // Owner Server Monitoring & Deletion Console state
+  const [serverSnapshot, setServerSnapshot] = useState<ServerStatusSummary | null>(null);
+  const [serverLoading, setServerLoading] = useState(false);
+  const [serverError, setServerError] = useState('');
+  const [serverViewMode, setServerViewMode] = useState<'visual' | 'classic'>('visual');
+  const [serverCategory, setServerCategory] = useState<'all' | ServerResourceCategory>('all');
+  const [serverSearch, setServerSearch] = useState('');
+  const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
+  const [deletingItemKey, setDeletingItemKey] = useState<string | null>(null);
+
   useEffect(() => {
     setTitleDraft(ownerPrefs.ownerTitle || DEFAULT_OWNER_TITLE);
   }, [ownerPrefs.ownerTitle]);
@@ -164,6 +202,41 @@ export function OwnerConsoleModal({
     const t = window.setTimeout(() => setConsoleToast(null), 2600);
     return () => window.clearTimeout(t);
   }, [consoleToast]);
+
+  const refreshServerSnapshot = async () => {
+    setServerLoading(true);
+    setServerError('');
+    try {
+      const snap = await fetchOwnerServerSnapshot({
+        knownRooms: rooms,
+        activeRoomId: activeRoom?.roomId,
+        knownUsers: allUsers,
+      });
+      setServerSnapshot(snap);
+    } catch (err) {
+      setServerError(err instanceof Error ? err.message : 'サーバー状態の取得に失敗しました');
+    } finally {
+      setServerLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onClose]);
+
+  useEffect(() => {
+    if (!isOpen || tab !== 'server') return;
+    void refreshServerSnapshot();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, tab]);
 
   // Automatically resolve user profiles for any memberIds / readBy / presence / ban IDs
   useEffect(() => {
@@ -289,6 +362,28 @@ export function OwnerConsoleModal({
         u.statusMessage.toLowerCase().includes(q)
     );
   }, [discoveredUsers, searchQuery]);
+
+  const filteredServerItems = useMemo(() => {
+    if (!serverSnapshot) return [];
+    const q = serverSearch.trim().toLowerCase();
+    return serverSnapshot.items.filter((item) => {
+      if (serverCategory !== 'all' && item.category !== serverCategory) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        item.title.toLowerCase().includes(q) ||
+        item.subtitle.toLowerCase().includes(q) ||
+        item.id.toLowerCase().includes(q) ||
+        item.collectionPath.toLowerCase().includes(q)
+      );
+    });
+  }, [serverCategory, serverSearch, serverSnapshot]);
+
+  const classicServerDumpText = useMemo(() => {
+    if (!serverSnapshot) return '';
+    return formatServerItemsAsClassicText(filteredServerItems, serverSnapshot);
+  }, [filteredServerItems, serverSnapshot]);
 
   if (!isOpen) return null;
 
@@ -434,6 +529,62 @@ export function OwnerConsoleModal({
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
     setConsoleToast('ユーザー＆ルーム一覧(JSON)を保存しました');
+  };
+
+  const handleDownloadClassicDump = () => {
+    if (!classicServerDumpText) return;
+    const blob = new Blob([classicServerDumpText], {
+      type: 'text/plain;charset=utf-8',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `server_status_${new Date().toISOString().slice(0, 10)}.txt`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    setConsoleToast('サーバー状態をクラシックテキスト(.txt)で保存しました');
+  };
+
+  const handleDeleteServerItem = async (item: ServerResourceItem) => {
+    const key = `${item.category}:${item.collectionPath}:${item.id}`;
+    if (confirmDeleteKey !== key) {
+      setConfirmDeleteKey(key);
+      return;
+    }
+    setDeletingItemKey(key);
+    try {
+      if (item.category === 'message') {
+        const roomId = item.secondaryId || item.collectionPath.split('/')[1] || '';
+        if (roomId) {
+          await unsendMessage(roomId, item.id);
+        }
+      } else if (item.category === 'room') {
+        await deleteServerRoomWithMessages(item.id);
+      } else if (item.category === 'voom') {
+        await deleteVoomPost(item.id, item.imageUrl);
+      } else if (item.category === 'sticker') {
+        await deleteCustomSticker(item.id);
+      } else if (item.category === 'request') {
+        await cancelFriendRequest(item.id);
+      } else if (item.category === 'ban') {
+        await unbanUserAccount(item.id);
+      } else if (item.category === 'user') {
+        if (item.id === profile.userId) {
+          setConsoleToast('現在ログイン中のオーナー自身のプロフィールは削除できません');
+          return;
+        }
+        await deleteUserProfileDoc(item.id);
+      }
+      setConfirmDeleteKey(null);
+      setConsoleToast(`サーバーから削除しました (${item.category}: ${item.id})`);
+      await refreshServerSnapshot();
+    } catch (err) {
+      setConsoleToast(err instanceof Error ? err.message : '削除に失敗しました');
+    } finally {
+      setDeletingItemKey(null);
+    }
   };
 
   const renderUserCard = (u: DiscoveredUserEntry, context: 'room' | 'global' = 'global') => {
@@ -670,6 +821,11 @@ export function OwnerConsoleModal({
               id: 'rooms' as const,
               label: '部屋・制限',
               icon: Megaphone,
+            },
+            {
+              id: 'server' as const,
+              label: 'サーバー監視',
+              icon: Server,
             },
             {
               id: 'style' as const,
@@ -1249,6 +1405,341 @@ export function OwnerConsoleModal({
                   </div>
                 ))}
               </div>
+            </div>
+          )}
+
+          {tab === 'server' && (
+            <div className="space-y-4">
+              {/* Server Health & Measured Load Banner */}
+              <div className="rounded-2xl bg-white border border-slate-200 p-4 space-y-3 shadow-xs">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Database className="w-4 h-4 text-amber-600 shrink-0" aria-hidden="true" />
+                    <h3 className="text-xs font-extrabold text-slate-900">
+                      サーバー負荷＆データ管理コンソール
+                    </h3>
+                    {serverSnapshot && (
+                      <span
+                        data-testid="server-load-badge"
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold ${
+                          serverSnapshot.loadLevel === 'heavy'
+                            ? 'bg-red-100 text-red-700'
+                            : serverSnapshot.loadLevel === 'elevated'
+                              ? 'bg-amber-100 text-amber-800'
+                              : 'bg-emerald-100 text-emerald-700'
+                        }`}
+                      >
+                        {serverSnapshot.loadLevel === 'heavy'
+                          ? '高負荷 (要整理)'
+                          : serverSnapshot.loadLevel === 'elevated'
+                            ? '注意 (やや増加)'
+                            : '安定・余裕あり'}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={serverLoading}
+                      onClick={() => void refreshServerSnapshot()}
+                      className="min-h-[34px] px-3 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-[11px] font-bold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${serverLoading ? 'animate-spin' : ''}`}
+                        aria-hidden="true"
+                      />
+                      <span>{serverLoading ? '計測中...' : '再計測'}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {serverError && (
+                  <p className="text-xs text-red-600 font-medium">{serverError}</p>
+                )}
+
+                {serverSnapshot && (
+                  <>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center">
+                      <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-2.5">
+                        <p className="text-sm font-extrabold text-slate-900 tabular-nums">
+                          {formatBytesHuman(serverSnapshot.estimatedTotalBytes)}
+                        </p>
+                        <p className="text-[10px] text-slate-500">サンプリング容量</p>
+                      </div>
+                      <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-2.5">
+                        <p className="text-sm font-extrabold text-slate-900 tabular-nums">
+                          {serverSnapshot.counts.users}人
+                        </p>
+                        <p className="text-[10px] text-slate-500">登録ユーザー総数</p>
+                      </div>
+                      <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-2.5">
+                        <p className="text-sm font-extrabold text-slate-900 tabular-nums">
+                          {serverSnapshot.counts.voomPosts}件 / {serverSnapshot.counts.customStickers}枚
+                        </p>
+                        <p className="text-[10px] text-slate-500">VOOM投稿 / スタンプ</p>
+                      </div>
+                      <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-2.5">
+                        <p className="text-sm font-extrabold text-slate-900 tabular-nums">
+                          {serverSnapshot.counts.sampledMessages}件
+                        </p>
+                        <p className="text-[10px] text-slate-500">
+                          抽出メッセージ ({serverSnapshot.counts.rooms}室)
+                        </p>
+                      </div>
+                    </div>
+                    <p className="text-[10px] text-slate-500">
+                      計測時刻: {new Date(serverSnapshot.sampledAtMs).toLocaleString('ja-JP')} ・ 申請 {serverSnapshot.counts.friendRequests}件 ・ BAN {serverSnapshot.counts.bans}件
+                    </p>
+                  </>
+                )}
+              </div>
+
+              {/* View Mode Switcher (Visual vs Classic Text) + Search + Category Filter */}
+              <div className="rounded-2xl bg-white border border-slate-200 p-3.5 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div
+                    role="group"
+                    aria-label="サーバー表示形式切り替え"
+                    className="inline-flex rounded-xl bg-slate-100 p-1 gap-1"
+                  >
+                    <button
+                      type="button"
+                      data-testid="server-view-visual"
+                      onClick={() => setServerViewMode('visual')}
+                      className={`min-h-[32px] px-3 rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer ${
+                        serverViewMode === 'visual'
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      <LayoutGrid className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>ビジュアル一覧</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="server-view-classic"
+                      onClick={() => setServerViewMode('classic')}
+                      className={`min-h-[32px] px-3 rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer ${
+                        serverViewMode === 'classic'
+                          ? 'bg-slate-900 text-emerald-300 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      <FileText className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>クラシック版テキスト表示</span>
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={!classicServerDumpText}
+                    onClick={handleDownloadClassicDump}
+                    className="min-h-[32px] px-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 disabled:opacity-45 text-slate-700 text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>.txt保存</span>
+                  </button>
+                </div>
+
+                <div className="relative flex items-center">
+                  <Search
+                    className="w-4 h-4 text-slate-400 absolute left-3 pointer-events-none"
+                    aria-hidden="true"
+                  />
+                  <input
+                    type="search"
+                    value={serverSearch}
+                    onChange={(e) => setServerSearch(e.target.value)}
+                    placeholder="ID・本文・投稿者名・パスで絞り込み..."
+                    className="w-full min-h-[38px] rounded-xl border border-slate-200 bg-slate-50 pl-9 pr-3 text-xs text-slate-900 focus:border-amber-500 focus:bg-white focus:outline-none"
+                  />
+                </div>
+
+                <div className="flex items-center gap-1.5 overflow-x-auto chat-scroll pb-0.5">
+                  {(
+                    [
+                      { id: 'all', label: 'すべて' },
+                      { id: 'message', label: 'メッセージ' },
+                      { id: 'voom', label: 'VOOM' },
+                      { id: 'sticker', label: 'スタンプ' },
+                      { id: 'room', label: 'ルーム' },
+                      { id: 'request', label: '申請' },
+                      { id: 'ban', label: 'BAN' },
+                      { id: 'user', label: 'ユーザー' },
+                    ] as const
+                  ).map((cat) => (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      onClick={() => setServerCategory(cat.id)}
+                      className={`min-h-[28px] px-2.5 rounded-full text-[11px] font-bold shrink-0 cursor-pointer transition-colors ${
+                        serverCategory === cat.id
+                          ? 'bg-amber-500 text-slate-950'
+                          : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                      }`}
+                    >
+                      {cat.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {serverLoading && !serverSnapshot ? (
+                <div className="rounded-2xl bg-white border border-slate-200 p-8 text-center text-xs text-slate-500">
+                  サーバー上のデータ状態を取得しています...
+                </div>
+              ) : filteredServerItems.length === 0 ? (
+                <div className="rounded-2xl bg-white border border-slate-200 p-6 text-center text-xs text-slate-500">
+                  条件に一致するサーバーアイテムがありません
+                </div>
+              ) : serverViewMode === 'classic' ? (
+                <div className="space-y-3">
+                  <pre
+                    data-testid="server-classic-dump"
+                    className="rounded-2xl bg-slate-950 text-emerald-300 border border-slate-800 p-3.5 text-[11px] font-mono leading-relaxed overflow-x-auto whitespace-pre"
+                  >
+                    {classicServerDumpText}
+                  </pre>
+
+                  {/* Classic Monospaced Direct Deletion Rows */}
+                  <div className="rounded-2xl bg-slate-950 border border-slate-800 p-3 space-y-1.5 font-mono text-[11px] text-slate-200">
+                    <p className="text-[10px] text-amber-300 font-bold pb-1 border-b border-slate-800">
+                      [CLASSIC DELETE COMMANDS] 対象を選択してサーバーから削除:
+                    </p>
+                    {filteredServerItems.map((item, idx) => {
+                      const key = `${item.category}:${item.collectionPath}:${item.id}`;
+                      const isSelfUser = item.category === 'user' && item.id === profile.userId;
+                      const confirming = confirmDeleteKey === key;
+                      const deleting = deletingItemKey === key;
+                      return (
+                        <div
+                          key={key}
+                          className="flex items-center justify-between gap-2 py-1 border-b border-slate-900 last:border-b-0"
+                        >
+                          <div className="min-w-0 truncate">
+                            <span className="text-slate-500">
+                              [{String(idx + 1).padStart(3, '0')}]
+                            </span>{' '}
+                            <span className="text-amber-300 uppercase">[{item.category}]</span>{' '}
+                            <span className="text-white">{item.title}</span>{' '}
+                            <span className="text-slate-400">
+                              ({item.collectionPath}/{item.id}) {formatBytesHuman(item.sizeBytes)}
+                            </span>
+                          </div>
+                          {isSelfUser ? (
+                            <span className="text-[10px] text-slate-500 shrink-0">[SELF]</span>
+                          ) : (
+                            <div className="flex items-center gap-1 shrink-0">
+                              {confirming && (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteKey(null)}
+                                  className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 text-[10px] cursor-pointer"
+                                >
+                                  [CANCEL]
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                disabled={deleting}
+                                onClick={() => void handleDeleteServerItem(item)}
+                                className={`px-2 py-0.5 rounded text-[10px] font-bold cursor-pointer ${
+                                  confirming
+                                    ? 'bg-red-600 text-white'
+                                    : 'bg-red-950 hover:bg-red-900 text-red-300 border border-red-800'
+                                }`}
+                              >
+                                {deleting ? '[DEL...]' : confirming ? '[CONFIRM DEL]' : '[DEL]'}
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {filteredServerItems.map((item) => {
+                    const key = `${item.category}:${item.collectionPath}:${item.id}`;
+                    const isSelfUser = item.category === 'user' && item.id === profile.userId;
+                    const confirming = confirmDeleteKey === key;
+                    const deleting = deletingItemKey === key;
+                    return (
+                      <div
+                        key={key}
+                        data-testid={`server-item-${item.category}-${item.id}`}
+                        className="rounded-2xl bg-white border border-slate-200 p-3 flex items-start justify-between gap-3"
+                      >
+                        <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                          {item.imageUrl && (
+                            <img
+                              src={item.imageUrl}
+                              alt=""
+                              className="w-11 h-11 rounded-xl object-cover border border-slate-200 shrink-0 bg-slate-100"
+                            />
+                          )}
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="px-1.5 py-0.5 rounded bg-slate-900 text-white text-[10px] font-bold uppercase">
+                                {item.category}
+                              </span>
+                              <span className="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-900 text-[10px] font-bold tabular-nums">
+                                {formatBytesHuman(item.sizeBytes)}
+                              </span>
+                              {item.createdAtMs > 0 && (
+                                <span className="text-[10px] text-slate-400 tabular-nums">
+                                  {formatRoomListTime(item.createdAtMs)}
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-xs font-bold text-slate-900 truncate">
+                              {item.title}
+                            </p>
+                            <p className="text-[11px] text-slate-600 line-clamp-2 break-all">
+                              {item.subtitle}
+                            </p>
+                            <code className="block text-[10px] font-mono text-slate-400 break-all">
+                              {item.collectionPath}/{item.id}
+                            </code>
+                          </div>
+                        </div>
+
+                        {isSelfUser ? (
+                          <span className="px-2 py-1 rounded-lg bg-slate-100 text-[10px] font-semibold text-slate-500 shrink-0">
+                            使用中
+                          </span>
+                        ) : (
+                          <div className="flex flex-col gap-1 shrink-0">
+                            <button
+                              type="button"
+                              disabled={deleting}
+                              onClick={() => void handleDeleteServerItem(item)}
+                              className={`min-h-[32px] px-2.5 rounded-xl text-[11px] font-bold flex items-center gap-1 cursor-pointer ${
+                                confirming
+                                  ? 'bg-red-600 text-white shadow-xs'
+                                  : 'bg-red-50 hover:bg-red-100 border border-red-200 text-red-700'
+                              }`}
+                            >
+                              <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                              <span>{deleting ? '削除中' : confirming ? '確定削除' : '削除'}</span>
+                            </button>
+                            {confirming && (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteKey(null)}
+                                className="min-h-[26px] px-2 rounded-lg bg-slate-100 text-[10px] font-semibold text-slate-600 cursor-pointer"
+                              >
+                                取消
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
 

@@ -3,8 +3,10 @@ import {
   collection,
   deleteDoc,
   doc,
+  getCountFromServer,
   getDoc,
   getDocs,
+  increment,
   limit,
   onSnapshot,
   query,
@@ -25,11 +27,13 @@ import {
 } from '../firebase';
 import {
   AI_FRIEND_USER_ID,
+  computeServerLoadLevel,
   CURRENT_OWNER_EPOCH,
   DEFAULT_OWNER_STYLE,
   DEFAULT_OWNER_TITLE,
   DEFAULT_ROOM_NAME,
   deriveDmRoomId,
+  deriveFriendRequestId,
   formatBanRemaining,
   generateRandomId,
   getMessagePreviewText,
@@ -40,6 +44,8 @@ import {
   isValidOwnerStyle,
   MAX_MESSAGE_TEXT_LENGTH,
   MAX_READ_BY_COUNT,
+  MAX_VOOM_CAPTION_LENGTH,
+  MAX_VOOM_COMMENT_LENGTH,
   parseCustomStickerKeywords,
   sanitizeCustomStickerLabel,
   sanitizeNickname,
@@ -50,17 +56,24 @@ import {
   toggleChecklistLineAtIndex,
   togglePollVote,
   toggleReactionMap,
+  toggleVoomLikeMap,
+  VOOM_STORY_TTL_MS,
   type ChatMessage,
   type ChatUserProfile,
   type CustomStickerEntry,
   type FriendEntry,
+  type FriendRequestEntry,
   type ReplyRef,
   type RoomNote,
   type RoomPoll,
   type RoomPresenceEntry,
   type RoomSummary,
   type ScheduledMessage,
+  type ServerResourceItem,
+  type ServerStatusSummary,
   type UserBanRecord,
+  type VoomComment,
+  type VoomPost,
 } from '../utils/chatLogic';
 import {
   sendPushToSubscriptions,
@@ -2718,3 +2731,862 @@ export async function deleteCustomSticker(
     }
   }
 }
+
+// ============================================================================
+// Friend Request & Approval Workflow (vs. Owner Approval-Free Instant Add)
+// ============================================================================
+
+function parseFriendRequestDoc(
+  id: string,
+  data: Record<string, unknown>
+): FriendRequestEntry {
+  const status =
+    data.status === 'accepted' || data.status === 'declined' ? data.status : 'pending';
+  return {
+    requestId: typeof data.requestId === 'string' ? data.requestId : id,
+    fromUserId: typeof data.fromUserId === 'string' ? data.fromUserId : '',
+    fromNickname: typeof data.fromNickname === 'string' ? data.fromNickname : 'ゲスト',
+    fromStatusMessage: typeof data.fromStatusMessage === 'string' ? data.fromStatusMessage : '',
+    fromAvatarUrl: typeof data.fromAvatarUrl === 'string' ? data.fromAvatarUrl : '',
+    fromIsOwner: data.fromIsOwner === true,
+    fromIsVip: data.fromIsVip === true,
+    fromOwnerStyle: isValidOwnerStyle(data.fromOwnerStyle) ? data.fromOwnerStyle : undefined,
+    fromOwnerTitle: typeof data.fromOwnerTitle === 'string' ? data.fromOwnerTitle : undefined,
+    toUserId: typeof data.toUserId === 'string' ? data.toUserId : '',
+    toNickname: typeof data.toNickname === 'string' ? data.toNickname : 'ゲスト',
+    toStatusMessage: typeof data.toStatusMessage === 'string' ? data.toStatusMessage : '',
+    toAvatarUrl: typeof data.toAvatarUrl === 'string' ? data.toAvatarUrl : '',
+    toIsOwner: data.toIsOwner === true,
+    toIsVip: data.toIsVip === true,
+    toOwnerStyle: isValidOwnerStyle(data.toOwnerStyle) ? data.toOwnerStyle : undefined,
+    toOwnerTitle: typeof data.toOwnerTitle === 'string' ? data.toOwnerTitle : undefined,
+    roomId: typeof data.roomId === 'string' ? data.roomId : '',
+    status,
+    createdAtMs:
+      typeof data.createdAtMs === 'number' && Number.isFinite(data.createdAtMs)
+        ? data.createdAtMs
+        : toMillis(data.createdAt),
+    updatedAtMs: toMillis(data.updatedAt),
+  };
+}
+
+export async function sendFriendRequest(
+  myProfile: ChatUserProfile,
+  targetProfile: ChatUserProfile
+): Promise<{ status: 'pending' | 'accepted'; request: FriendRequestEntry }> {
+  const targetId = targetProfile.userId.trim();
+  if (!isValidEntityId(targetId) || targetId === myProfile.userId) {
+    throw new Error('有効な相手のユーザーを選択してください');
+  }
+
+  await syncUserProfileToCloud(myProfile);
+
+  // Check if the other user already sent a pending request to us -> mutual accept!
+  const reverseReqId = deriveFriendRequestId(targetId, myProfile.userId);
+  try {
+    const reverseSnap = await getDoc(doc(db, 'friendRequests', reverseReqId));
+    if (reverseSnap.exists()) {
+      const reverseReq = parseFriendRequestDoc(reverseSnap.id, reverseSnap.data());
+      if (reverseReq.status === 'pending') {
+        await acceptFriendRequest(reverseReq, myProfile);
+        return { status: 'accepted', request: { ...reverseReq, status: 'accepted' } };
+      }
+    }
+  } catch {
+    // Non-fatal check
+  }
+
+  const requestId = deriveFriendRequestId(myProfile.userId, targetId);
+  const path = `friendRequests/${requestId}`;
+  const reqRef = doc(db, 'friendRequests', requestId);
+  const dmRoomId = deriveDmRoomId(myProfile.userId, targetId);
+  const nowMs = Date.now();
+
+  const myOwner = isEffectiveOwner(myProfile.isOwner, myProfile.ownerEpoch);
+  const targetOwner = isEffectiveOwner(targetProfile.isOwner, targetProfile.ownerEpoch);
+
+  const payload = {
+    requestId,
+    scope: 'global',
+    fromUserId: myProfile.userId,
+    fromNickname: sanitizeNickname(myProfile.nickname) || 'ゲスト',
+    fromStatusMessage: sanitizeStatusMessage(myProfile.statusMessage),
+    fromAvatarUrl: myProfile.avatarUrl.slice(0, 180000),
+    fromIsOwner: myOwner,
+    fromIsVip: Boolean(myProfile.isVip),
+    fromOwnerStyle: isValidOwnerStyle(myProfile.ownerStyle)
+      ? myProfile.ownerStyle
+      : DEFAULT_OWNER_STYLE,
+    fromOwnerTitle:
+      sanitizeOwnerTitle(myProfile.ownerTitle || DEFAULT_OWNER_TITLE) || DEFAULT_OWNER_TITLE,
+    toUserId: targetId,
+    toNickname: sanitizeNickname(targetProfile.nickname) || 'ゲスト',
+    toStatusMessage: sanitizeStatusMessage(targetProfile.statusMessage),
+    toAvatarUrl: targetProfile.avatarUrl.slice(0, 180000),
+    toIsOwner: targetOwner,
+    toIsVip: Boolean(targetProfile.isVip),
+    toOwnerStyle: isValidOwnerStyle(targetProfile.ownerStyle)
+      ? targetProfile.ownerStyle
+      : DEFAULT_OWNER_STYLE,
+    toOwnerTitle:
+      sanitizeOwnerTitle(targetProfile.ownerTitle || DEFAULT_OWNER_TITLE) || DEFAULT_OWNER_TITLE,
+    roomId: dmRoomId,
+    status: 'pending' as const,
+    createdAtMs: nowMs,
+  };
+
+  try {
+    const existingSnap = await getDoc(reqRef);
+    if (!existingSnap.exists()) {
+      await setDoc(reqRef, {
+        ...payload,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(reqRef, {
+        status: 'pending',
+        fromNickname: payload.fromNickname,
+        fromStatusMessage: payload.fromStatusMessage,
+        fromAvatarUrl: payload.fromAvatarUrl,
+        fromIsOwner: payload.fromIsOwner,
+        fromIsVip: payload.fromIsVip,
+        fromOwnerStyle: payload.fromOwnerStyle,
+        fromOwnerTitle: payload.fromOwnerTitle,
+        toNickname: payload.toNickname,
+        toStatusMessage: payload.toStatusMessage,
+        toAvatarUrl: payload.toAvatarUrl,
+        toIsOwner: payload.toIsOwner,
+        toIsVip: payload.toIsVip,
+        toOwnerStyle: payload.toOwnerStyle,
+        toOwnerTitle: payload.toOwnerTitle,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+
+  return {
+    status: 'pending',
+    request: {
+      ...payload,
+      updatedAtMs: nowMs,
+    },
+  };
+}
+
+export async function acceptFriendRequest(
+  req: FriendRequestEntry,
+  myProfile: ChatUserProfile
+): Promise<FriendEntry> {
+  const path = `friendRequests/${req.requestId}`;
+  try {
+    await updateDoc(doc(db, 'friendRequests', req.requestId), {
+      status: 'accepted',
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+
+  // Establish mutual friend links + DM room for both participants
+  const partnerId = req.fromUserId === myProfile.userId ? req.toUserId : req.fromUserId;
+  return await addFriendById(myProfile, partnerId);
+}
+
+export async function declineFriendRequest(requestId: string): Promise<void> {
+  const cleanId = requestId.trim();
+  if (!cleanId) return;
+  const path = `friendRequests/${cleanId}`;
+  try {
+    await updateDoc(doc(db, 'friendRequests', cleanId), {
+      status: 'declined',
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function cancelFriendRequest(requestId: string): Promise<void> {
+  const cleanId = requestId.trim();
+  if (!cleanId) return;
+  const path = `friendRequests/${cleanId}`;
+  try {
+    await deleteDoc(doc(db, 'friendRequests', cleanId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export function subscribeToIncomingFriendRequests(
+  userId: string,
+  onRequests: (list: FriendRequestEntry[]) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'friendRequests'),
+    where('toUserId', '==', userId),
+    limit(60)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => parseFriendRequestDoc(d.id, d.data()))
+        .filter((r) => r.status === 'pending')
+        .sort((a, b) => b.createdAtMs - a.createdAtMs);
+      onRequests(list);
+    },
+    (err) => {
+      console.warn('Incoming friend requests sync warning:', err);
+    }
+  );
+}
+
+export function subscribeToOutgoingFriendRequests(
+  userId: string,
+  onRequests: (list: FriendRequestEntry[]) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'friendRequests'),
+    where('fromUserId', '==', userId),
+    limit(60)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => parseFriendRequestDoc(d.id, d.data()))
+        .filter((r) => r.status === 'pending')
+        .sort((a, b) => b.createdAtMs - a.createdAtMs);
+      onRequests(list);
+    },
+    (err) => {
+      console.warn('Outgoing friend requests sync warning:', err);
+    }
+  );
+}
+
+// ============================================================================
+// LINE VOOM (Image-Only 24h Stories & Photo/Text Timeline — NO VIDEO)
+// ============================================================================
+
+async function uploadVoomImageToStorageOrFallback(
+  file: File,
+  postId: string
+): Promise<string> {
+  if (file.type && !file.type.startsWith('image/')) {
+    throw new Error('VOOMには画像ファイルのみ投稿できます（動画は非対応です）');
+  }
+  const { blob } = await compressImage(file, 1080, 0.82);
+
+  if (!storageUnavailableForSession) {
+    try {
+      storage.maxUploadRetryTime = 2000;
+      storage.maxOperationRetryTime = 2000;
+      const storageRef = ref(storage, `voomPosts/${postId}.jpg`);
+      const uploadPromise = (async () => {
+        await uploadBytes(storageRef, blob, { contentType: 'image/jpeg' });
+        return await getDownloadURL(storageRef);
+      })();
+      const timeoutPromise = new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('Storage upload timeout')), 2500)
+      );
+      const downloadUrl = await Promise.race([uploadPromise, timeoutPromise]);
+      if (downloadUrl && downloadUrl.startsWith('https://') && downloadUrl.length <= 350000) {
+        return downloadUrl;
+      }
+    } catch {
+      storageUnavailableForSession = true;
+    }
+  }
+
+  for (const [dim, q] of [
+    [760, 0.74],
+    [560, 0.64],
+    [420, 0.54],
+  ] as const) {
+    const { dataUrl } = await compressImage(file, dim, q);
+    if (dataUrl.length <= 340000) {
+      return dataUrl;
+    }
+  }
+
+  throw new Error('画像サイズが大きすぎます。別の画像をお選びください。');
+}
+
+export async function createVoomPost(params: {
+  authorProfile: ChatUserProfile;
+  kind: 'story' | 'post';
+  caption: string;
+  file?: File | null;
+}): Promise<VoomPost> {
+  const { authorProfile, kind, caption, file } = params;
+  const cleanCaption = caption.trim().slice(0, MAX_VOOM_CAPTION_LENGTH);
+
+  if (kind === 'story' && !file) {
+    throw new Error('ストーリーには画像を選択してください');
+  }
+  if (kind === 'post' && !file && !cleanCaption) {
+    throw new Error('テキストまたは画像を入力してください');
+  }
+
+  const postId = generateRandomId(kind === 'story' ? 'story' : 'voom');
+  const imageUrl = file ? await uploadVoomImageToStorageOrFallback(file, postId) : '';
+  const nowMs = Date.now();
+  const expiresAtMs = kind === 'story' ? nowMs + VOOM_STORY_TTL_MS : 0;
+  const authorName = sanitizeNickname(authorProfile.nickname) || 'ゲスト';
+  const effectiveOwner = isEffectiveOwner(authorProfile.isOwner, authorProfile.ownerEpoch);
+
+  const path = `voomPosts/${postId}`;
+  try {
+    await setDoc(doc(db, 'voomPosts', postId), {
+      postId,
+      scope: 'global',
+      kind,
+      authorId: authorProfile.userId,
+      authorName,
+      authorAvatarUrl: authorProfile.avatarUrl.slice(0, 180000),
+      authorIsOwner: effectiveOwner,
+      authorIsVip: Boolean(authorProfile.isVip),
+      authorOwnerStyle: isValidOwnerStyle(authorProfile.ownerStyle)
+        ? authorProfile.ownerStyle
+        : DEFAULT_OWNER_STYLE,
+      authorOwnerTitle:
+        sanitizeOwnerTitle(authorProfile.ownerTitle || DEFAULT_OWNER_TITLE) ||
+        DEFAULT_OWNER_TITLE,
+      authorOwnerEpoch: CURRENT_OWNER_EPOCH,
+      caption: cleanCaption,
+      imageUrl,
+      likes: {},
+      commentCount: 0,
+      expiresAtMs,
+      createdAtMs: nowMs,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+
+  return {
+    postId,
+    kind,
+    authorId: authorProfile.userId,
+    authorName,
+    authorAvatarUrl: authorProfile.avatarUrl.slice(0, 180000),
+    authorIsOwner: effectiveOwner,
+    authorIsVip: Boolean(authorProfile.isVip),
+    authorOwnerStyle: isValidOwnerStyle(authorProfile.ownerStyle)
+      ? authorProfile.ownerStyle
+      : DEFAULT_OWNER_STYLE,
+    authorOwnerTitle:
+      sanitizeOwnerTitle(authorProfile.ownerTitle || DEFAULT_OWNER_TITLE) ||
+      DEFAULT_OWNER_TITLE,
+    authorOwnerEpoch: effectiveOwner ? CURRENT_OWNER_EPOCH : undefined,
+    caption: cleanCaption,
+    imageUrl,
+    likes: {},
+    commentCount: 0,
+    expiresAtMs,
+    createdAtMs: nowMs,
+    updatedAtMs: nowMs,
+  };
+}
+
+function parseVoomPostDoc(id: string, data: Record<string, unknown>): VoomPost {
+  const rawLikes = data.likes;
+  const likes: Record<string, string> = {};
+  if (rawLikes && typeof rawLikes === 'object') {
+    for (const [k, v] of Object.entries(rawLikes as Record<string, unknown>)) {
+      if (typeof v === 'string') likes[k] = v;
+    }
+  }
+  const effectiveOwner = isEffectiveOwner(data.authorIsOwner, data.authorOwnerEpoch);
+  return {
+    postId: typeof data.postId === 'string' ? data.postId : id,
+    kind: data.kind === 'story' ? 'story' : 'post',
+    authorId: typeof data.authorId === 'string' ? data.authorId : '',
+    authorName: typeof data.authorName === 'string' ? data.authorName : 'ゲスト',
+    authorAvatarUrl: typeof data.authorAvatarUrl === 'string' ? data.authorAvatarUrl : '',
+    authorIsOwner: effectiveOwner,
+    authorIsVip: data.authorIsVip === true,
+    authorOwnerStyle: isValidOwnerStyle(data.authorOwnerStyle)
+      ? data.authorOwnerStyle
+      : DEFAULT_OWNER_STYLE,
+    authorOwnerTitle:
+      typeof data.authorOwnerTitle === 'string' && data.authorOwnerTitle.trim()
+        ? sanitizeOwnerTitle(data.authorOwnerTitle)
+        : DEFAULT_OWNER_TITLE,
+    authorOwnerEpoch: effectiveOwner ? CURRENT_OWNER_EPOCH : undefined,
+    caption: typeof data.caption === 'string' ? data.caption : '',
+    imageUrl: typeof data.imageUrl === 'string' ? data.imageUrl : '',
+    likes,
+    commentCount:
+      typeof data.commentCount === 'number' && Number.isFinite(data.commentCount)
+        ? data.commentCount
+        : 0,
+    expiresAtMs:
+      typeof data.expiresAtMs === 'number' && Number.isFinite(data.expiresAtMs)
+        ? data.expiresAtMs
+        : 0,
+    createdAtMs:
+      typeof data.createdAtMs === 'number' && Number.isFinite(data.createdAtMs)
+        ? data.createdAtMs
+        : toMillis(data.createdAt),
+    updatedAtMs: toMillis(data.updatedAt),
+  };
+}
+
+export function subscribeToVoomPosts(onPosts: (posts: VoomPost[]) => void): Unsubscribe {
+  const q = query(
+    collection(db, 'voomPosts'),
+    where('scope', '==', 'global'),
+    limit(120)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => parseVoomPostDoc(d.id, d.data()))
+        .sort((a, b) => b.createdAtMs - a.createdAtMs);
+      onPosts(list);
+    },
+    (err) => {
+      console.warn('VOOM posts sync warning:', err);
+    }
+  );
+}
+
+export async function toggleVoomPostLike(
+  postId: string,
+  currentLikes: Record<string, string>,
+  userId: string
+): Promise<void> {
+  const nextLikes = toggleVoomLikeMap(currentLikes, userId);
+  const path = `voomPosts/${postId}`;
+  try {
+    await updateDoc(doc(db, 'voomPosts', postId), {
+      likes: nextLikes,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteVoomPost(postId: string, imageUrl?: string): Promise<void> {
+  const cleanId = postId.trim();
+  if (!cleanId) return;
+  const path = `voomPosts/${cleanId}`;
+  try {
+    await deleteDoc(doc(db, 'voomPosts', cleanId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+  if (imageUrl && imageUrl.startsWith('https://firebasestorage.googleapis.com')) {
+    try {
+      await deleteObject(ref(storage, `voomPosts/${cleanId}.jpg`));
+    } catch {
+      // Ignore storage cleanup errors
+    }
+  }
+}
+
+export async function addVoomComment(
+  postId: string,
+  authorProfile: ChatUserProfile,
+  text: string
+): Promise<void> {
+  const cleanText = text.trim().slice(0, MAX_VOOM_COMMENT_LENGTH);
+  if (!cleanText) return;
+  const commentId = generateRandomId('vcmt');
+  const nowMs = Date.now();
+  const path = `voomPosts/${postId}/comments/${commentId}`;
+  const effectiveOwner = isEffectiveOwner(authorProfile.isOwner, authorProfile.ownerEpoch);
+
+  try {
+    await setDoc(doc(db, 'voomPosts', postId, 'comments', commentId), {
+      commentId,
+      postId,
+      authorId: authorProfile.userId,
+      authorName: sanitizeNickname(authorProfile.nickname) || 'ゲスト',
+      authorAvatarUrl: authorProfile.avatarUrl.slice(0, 180000),
+      authorIsOwner: effectiveOwner,
+      authorIsVip: Boolean(authorProfile.isVip),
+      authorOwnerStyle: isValidOwnerStyle(authorProfile.ownerStyle)
+        ? authorProfile.ownerStyle
+        : DEFAULT_OWNER_STYLE,
+      authorOwnerTitle:
+        sanitizeOwnerTitle(authorProfile.ownerTitle || DEFAULT_OWNER_TITLE) ||
+        DEFAULT_OWNER_TITLE,
+      authorOwnerEpoch: CURRENT_OWNER_EPOCH,
+      text: cleanText,
+      createdAtMs: nowMs,
+      createdAt: serverTimestamp(),
+    });
+    await updateDoc(doc(db, 'voomPosts', postId), {
+      commentCount: increment(1),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export function subscribeToVoomComments(
+  postId: string,
+  onComments: (comments: VoomComment[]) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'voomPosts', postId, 'comments'),
+    where('postId', '==', postId),
+    limit(60)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list: VoomComment[] = snap.docs
+        .map((d) => {
+          const data = d.data();
+          const effectiveOwner = isEffectiveOwner(data.authorIsOwner, data.authorOwnerEpoch);
+          return {
+            commentId: typeof data.commentId === 'string' ? data.commentId : d.id,
+            postId: typeof data.postId === 'string' ? data.postId : postId,
+            authorId: typeof data.authorId === 'string' ? data.authorId : '',
+            authorName: typeof data.authorName === 'string' ? data.authorName : 'ゲスト',
+            authorAvatarUrl:
+              typeof data.authorAvatarUrl === 'string' ? data.authorAvatarUrl : '',
+            authorIsOwner: effectiveOwner,
+            authorIsVip: data.authorIsVip === true,
+            authorOwnerStyle: isValidOwnerStyle(data.authorOwnerStyle)
+              ? data.authorOwnerStyle
+              : DEFAULT_OWNER_STYLE,
+            authorOwnerTitle:
+              typeof data.authorOwnerTitle === 'string' ? data.authorOwnerTitle : undefined,
+            authorOwnerEpoch: effectiveOwner ? CURRENT_OWNER_EPOCH : undefined,
+            text: typeof data.text === 'string' ? data.text : '',
+            createdAtMs:
+              typeof data.createdAtMs === 'number' && Number.isFinite(data.createdAtMs)
+                ? data.createdAtMs
+                : toMillis(data.createdAt),
+          };
+        })
+        .sort((a, b) => a.createdAtMs - b.createdAtMs);
+      onComments(list);
+    },
+    (err) => {
+      console.warn('VOOM comments sync warning:', err);
+    }
+  );
+}
+
+// ============================================================================
+// Owner Server Status Monitoring & Resource Deletion
+// ============================================================================
+
+function estimateJsonBytes(obj: unknown): number {
+  try {
+    return new Blob([JSON.stringify(obj)]).size;
+  } catch {
+    return JSON.stringify(obj).length * 2;
+  }
+}
+
+export async function fetchOwnerServerSnapshot(params: {
+  knownRooms: ReadonlyArray<RoomSummary>;
+  activeRoomId?: string | null;
+  knownUsers?: ReadonlyArray<ChatUserProfile>;
+}): Promise<ServerStatusSummary> {
+  const { knownRooms, activeRoomId, knownUsers = [] } = params;
+  const usersQ = query(collection(db, 'users'), where('userId', '>=', ''), limit(150));
+  const voomQ = query(collection(db, 'voomPosts'), where('scope', '==', 'global'), limit(100));
+  const stickerQ = query(
+    collection(db, 'customStickers'),
+    where('scope', '==', 'global'),
+    limit(100)
+  );
+  const reqQ = query(
+    collection(db, 'friendRequests'),
+    where('scope', '==', 'global'),
+    limit(100)
+  );
+  const banQ = query(collection(db, 'bans'), where('scope', '==', 'global'), limit(100));
+
+  const safeCount = async (qRef: ReturnType<typeof query>): Promise<number> => {
+    try {
+      const snap = await getCountFromServer(qRef);
+      return snap.data().count;
+    } catch {
+      return 0;
+    }
+  };
+
+  const [
+    usersCount,
+    voomCount,
+    stickersCount,
+    requestsCount,
+    bansCount,
+    usersSnap,
+    voomSnap,
+    stickersSnap,
+    reqSnap,
+    banSnap,
+  ] = await Promise.all([
+    safeCount(query(collection(db, 'users'), where('userId', '>=', ''))),
+    safeCount(query(collection(db, 'voomPosts'), where('scope', '==', 'global'))),
+    safeCount(query(collection(db, 'customStickers'), where('scope', '==', 'global'))),
+    safeCount(query(collection(db, 'friendRequests'), where('scope', '==', 'global'))),
+    safeCount(query(collection(db, 'bans'), where('scope', '==', 'global'))),
+    getDocs(usersQ).catch(() => null),
+    getDocs(voomQ).catch(() => null),
+    getDocs(stickerQ).catch(() => null),
+    getDocs(reqQ).catch(() => null),
+    getDocs(banQ).catch(() => null),
+  ]);
+
+  const items: ServerResourceItem[] = [];
+  let totalBytes = 0;
+
+  // Users
+  const userIdsSet = new Set<string>(knownUsers.map((u) => u.userId));
+  usersSnap?.docs.forEach((d) => {
+    const data = d.data();
+    const uid = typeof data.userId === 'string' ? data.userId : d.id;
+    userIdsSet.add(uid);
+    const bytes = estimateJsonBytes(data);
+    totalBytes += bytes;
+    items.push({
+      id: uid,
+      category: 'user',
+      collectionPath: 'users',
+      title: typeof data.nickname === 'string' ? data.nickname : uid,
+      subtitle: typeof data.statusMessage === 'string' && data.statusMessage ? data.statusMessage : uid,
+      sizeBytes: bytes,
+      createdAtMs: toMillis(data.updatedAt),
+      imageUrl: typeof data.avatarUrl === 'string' ? data.avatarUrl : undefined,
+    });
+  });
+
+  // Discover room IDs safely from knownRooms, activeRoomId, and sampled users' /rooms index
+  const roomIdsSet = new Set<string>(knownRooms.map((r) => r.roomId));
+  if (activeRoomId) roomIdsSet.add(activeRoomId);
+
+  const sampledUserIdsForRooms = Array.from(userIdsSet).slice(0, 12);
+  await Promise.all(
+    sampledUserIdsForRooms.map(async (uid) => {
+      try {
+        const userRoomsSnap = await getDocs(
+          query(collection(db, 'users', uid, 'rooms'), where('ownerId', '==', uid), limit(25))
+        );
+        userRoomsSnap.docs.forEach((rd) => {
+          const rid = typeof rd.data().roomId === 'string' ? rd.data().roomId : rd.id;
+          if (rid) roomIdsSet.add(rid);
+        });
+      } catch {
+        // Non-fatal
+      }
+    })
+  );
+
+  const roomIds = Array.from(roomIdsSet).slice(0, 20);
+  let totalSampledMessagesCount = 0;
+
+  await Promise.all(
+    roomIds.map(async (rid) => {
+      try {
+        const [roomSnap, msgCount, msgSnap] = await Promise.all([
+          getDoc(doc(db, 'rooms', rid)).catch(() => null),
+          safeCount(query(collection(db, 'rooms', rid, 'messages'), where('roomId', '==', rid))),
+          getDocs(
+            query(
+              collection(db, 'rooms', rid, 'messages'),
+              where('roomId', '==', rid),
+              limit(25)
+            )
+          ).catch(() => null),
+        ]);
+
+        const roomData = roomSnap?.exists() ? roomSnap.data() : null;
+        const roomName =
+          (roomData && typeof roomData.name === 'string' ? roomData.name : '') ||
+          knownRooms.find((r) => r.roomId === rid)?.name ||
+          rid;
+
+        if (roomData) {
+          const rBytes = estimateJsonBytes(roomData);
+          totalBytes += rBytes;
+          items.push({
+            id: rid,
+            category: 'room',
+            collectionPath: 'rooms',
+            title: `${roomName} (${String(roomData.type ?? 'room')})`,
+            subtitle: `メッセージ ${msgCount}件 / 参加 ${Array.isArray(roomData.memberIds) ? roomData.memberIds.length : 0}人`,
+            sizeBytes: rBytes,
+            createdAtMs:
+              typeof roomData.lastMessageAtMs === 'number' && roomData.lastMessageAtMs > 0
+                ? roomData.lastMessageAtMs
+                : toMillis(roomData.updatedAt),
+          });
+        }
+
+        totalSampledMessagesCount += msgCount;
+        msgSnap?.docs.forEach((md) => {
+          const mdata = md.data();
+          const mBytes = estimateJsonBytes(mdata);
+          totalBytes += mBytes;
+          const mType = typeof mdata.type === 'string' ? mdata.type : 'text';
+          const senderName = typeof mdata.senderName === 'string' ? mdata.senderName : '不明';
+          const preview =
+            mType === 'image'
+              ? '[画像メッセージ]'
+              : mType === 'voice'
+                ? `[ボイス ${Number(mdata.audioDurationSec ?? 0)}秒]`
+                : mType === 'sticker'
+                  ? `[スタンプ: ${String(mdata.stickerId ?? '')}]`
+                  : String(mdata.text ?? '').slice(0, 60);
+          items.push({
+            id: md.id,
+            secondaryId: rid,
+            category: 'message',
+            collectionPath: `rooms/${rid}/messages`,
+            title: `${senderName} (${roomName})`,
+            subtitle: preview,
+            sizeBytes: mBytes,
+            createdAtMs: toMillis(mdata.createdAt),
+            imageUrl: typeof mdata.imageUrl === 'string' ? mdata.imageUrl : undefined,
+          });
+        });
+      } catch {
+        // Non-fatal room inspection error
+      }
+    })
+  );
+
+  // VOOM posts
+  voomSnap?.docs.forEach((d) => {
+    const data = d.data();
+    const bytes = estimateJsonBytes(data);
+    totalBytes += bytes;
+    items.push({
+      id: d.id,
+      category: 'voom',
+      collectionPath: 'voomPosts',
+      title: `${data.kind === 'story' ? '[ストーリー]' : '[VOOM投稿]'} ${String(data.authorName ?? '')}`,
+      subtitle: String(data.caption ?? '').slice(0, 60) || '(画像のみ)',
+      sizeBytes: bytes,
+      createdAtMs:
+        typeof data.createdAtMs === 'number' ? data.createdAtMs : toMillis(data.createdAt),
+      imageUrl: typeof data.imageUrl === 'string' ? data.imageUrl : undefined,
+    });
+  });
+
+  // Custom stickers
+  stickersSnap?.docs.forEach((d) => {
+    const data = d.data();
+    const bytes = estimateJsonBytes(data);
+    totalBytes += bytes;
+    items.push({
+      id: d.id,
+      category: 'sticker',
+      collectionPath: 'customStickers',
+      title: String(data.label ?? d.id),
+      subtitle: `作成者: ${String(data.creatorName ?? '不明')}`,
+      sizeBytes: bytes,
+      createdAtMs:
+        typeof data.createdAtMs === 'number' ? data.createdAtMs : toMillis(data.createdAt),
+      imageUrl: typeof data.imageUrl === 'string' ? data.imageUrl : undefined,
+    });
+  });
+
+  // Friend requests
+  reqSnap?.docs.forEach((d) => {
+    const data = d.data();
+    const bytes = estimateJsonBytes(data);
+    totalBytes += bytes;
+    items.push({
+      id: d.id,
+      category: 'request',
+      collectionPath: 'friendRequests',
+      title: `${String(data.fromNickname ?? '')} → ${String(data.toNickname ?? '')}`,
+      subtitle: `状態: ${String(data.status ?? 'pending')}`,
+      sizeBytes: bytes,
+      createdAtMs:
+        typeof data.createdAtMs === 'number' ? data.createdAtMs : toMillis(data.createdAt),
+    });
+  });
+
+  // BANs
+  banSnap?.docs.forEach((d) => {
+    const data = d.data();
+    const bytes = estimateJsonBytes(data);
+    totalBytes += bytes;
+    items.push({
+      id: d.id,
+      category: 'ban',
+      collectionPath: 'bans',
+      title: `BAN対象: ${String(data.userId ?? d.id)}`,
+      subtitle: `${String(data.durationLabel ?? '')} / ${String(data.reason ?? '理由なし')}`,
+      sizeBytes: bytes,
+      createdAtMs: toMillis(data.updatedAt),
+    });
+  });
+
+  items.sort((a, b) => b.sizeBytes - a.sizeBytes || b.createdAtMs - a.createdAtMs);
+
+  const counts = {
+    users: usersCount,
+    voomPosts: voomCount,
+    customStickers: stickersCount,
+    friendRequests: requestsCount,
+    bans: bansCount,
+    rooms: roomIds.length,
+    sampledMessages: totalSampledMessagesCount,
+  };
+
+  return {
+    sampledAtMs: Date.now(),
+    counts,
+    estimatedTotalBytes: totalBytes,
+    loadLevel: computeServerLoadLevel(counts, totalBytes),
+    items,
+  };
+}
+
+export async function deleteServerRoomWithMessages(roomId: string): Promise<void> {
+  const cleanId = roomId.trim();
+  if (!cleanId) return;
+  try {
+    const msgSnap = await getDocs(
+      query(collection(db, 'rooms', cleanId, 'messages'), where('roomId', '==', cleanId), limit(150))
+    ).catch(() => null);
+    if (msgSnap) {
+      await Promise.all(msgSnap.docs.map((m) => deleteDoc(m.ref).catch(() => {})));
+    }
+    const roomSnap = await getDoc(doc(db, 'rooms', cleanId)).catch(() => null);
+    if (roomSnap?.exists()) {
+      const mIds = Array.isArray(roomSnap.data().memberIds)
+        ? (roomSnap.data().memberIds as unknown[]).filter((v): v is string => typeof v === 'string')
+        : [];
+      await Promise.all(
+        mIds.map((uid) => deleteDoc(doc(db, 'users', uid, 'rooms', cleanId)).catch(() => {}))
+      );
+    }
+    await deleteDoc(doc(db, 'rooms', cleanId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `rooms/${cleanId}`);
+  }
+}
+
+export async function deleteUserProfileDoc(userId: string): Promise<void> {
+  const cleanId = userId.trim();
+  if (!isValidEntityId(cleanId)) return;
+  try {
+    await deleteDoc(doc(db, 'users', cleanId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `users/${cleanId}`);
+  }
+}
+

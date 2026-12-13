@@ -1,9 +1,10 @@
-import { useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
   Activity,
   BarChart3,
   Bell,
   BellOff,
+  Calculator,
   Check,
   CheckSquare,
   Dices,
@@ -17,12 +18,16 @@ import {
   Lock,
   Mic,
   Palette,
+  Pause,
+  Play,
   Plus,
+  RotateCcw,
   Send,
   Smile,
   Sparkles,
   Square,
   StickyNote,
+  Timer,
   Trash2,
   UserPlus,
   Users,
@@ -31,6 +36,7 @@ import {
 import { StickerArt } from '../data/stickers';
 import { summarizeRoomMessages } from '../services/aiService';
 import {
+  calculateSplitBill,
   CHAT_WALLPAPERS,
   computePollResults,
   computeRoomStats,
@@ -49,6 +55,7 @@ import {
   type RoomNote,
   type RoomPoll,
   type RoomPresenceEntry,
+  type SplitBillRounding,
 } from '../utils/chatLogic';
 
 export type RoomToolsTab = 'polls' | 'notes' | 'album' | 'settings';
@@ -172,6 +179,40 @@ export function RoomToolsDrawer({
     total: number;
   } | null>(null);
 
+  // Split Bill Calculator State
+  const [billTotalInput, setBillTotalInput] = useState('6000');
+  const [billPeopleInput, setBillPeopleInput] = useState('3');
+  const [billRounding, setBillRounding] = useState<SplitBillRounding>('ceil_100');
+
+  // Pomodoro / Focus Timer State
+  const [focusMinutes, setFocusMinutes] = useState(25);
+  const [focusRemainingSec, setFocusRemainingSec] = useState(25 * 60);
+  const [focusRunning, setFocusRunning] = useState(false);
+
+  useEffect(() => {
+    if (!focusRunning) return;
+    const timer = window.setInterval(() => {
+      setFocusRemainingSec((prev) => {
+        if (prev <= 1) {
+          setFocusRunning(false);
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [focusRunning]);
+
+  const splitBillSummary = useMemo(
+    () =>
+      calculateSplitBill({
+        totalYen: Number(billTotalInput) || 0,
+        peopleCount: Number(billPeopleInput) || 1,
+        rounding: billRounding,
+      }),
+    [billPeopleInput, billRounding, billTotalInput]
+  );
+
   // Album Filter
   const [albumSection, setAlbumSection] = useState<'images' | 'stickers' | 'voice' | 'links'>('images');
 
@@ -220,6 +261,18 @@ export function RoomToolsDrawer({
     }
     return items;
   }, [messages]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onClose]);
 
   if (!isOpen) return null;
 
@@ -1355,6 +1408,203 @@ export function RoomToolsDrawer({
                       </div>
                     ))}
                   </div>
+                )}
+              </div>
+
+              {/* Convenience Widget: Split Bill Calculator */}
+              <div
+                data-testid="room-splitbill-card"
+                className="bg-white border border-slate-200 rounded-2xl p-3.5 space-y-2.5"
+              >
+                <div className="flex items-center gap-2">
+                  <Calculator className="w-4 h-4 text-[#059642]" aria-hidden="true" />
+                  <h3 className="text-xs font-bold text-slate-800">割り勘・精算計算</h3>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label
+                      htmlFor="split-bill-total"
+                      className="block text-[10px] font-bold text-slate-500 mb-1"
+                    >
+                      合計金額 (円)
+                    </label>
+                    <input
+                      id="split-bill-total"
+                      type="number"
+                      min={0}
+                      step={100}
+                      value={billTotalInput}
+                      onChange={(e) => setBillTotalInput(e.target.value)}
+                      className="w-full min-h-[36px] rounded-xl border border-slate-300 px-3 text-xs font-bold text-slate-900 tabular-nums focus:border-[#06C755] focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="split-bill-people"
+                      className="block text-[10px] font-bold text-slate-500 mb-1"
+                    >
+                      人数 (人)
+                    </label>
+                    <input
+                      id="split-bill-people"
+                      type="number"
+                      min={1}
+                      max={99}
+                      value={billPeopleInput}
+                      onChange={(e) => setBillPeopleInput(e.target.value)}
+                      className="w-full min-h-[36px] rounded-xl border border-slate-300 px-3 text-xs font-bold text-slate-900 tabular-nums focus:border-[#06C755] focus:outline-none"
+                    />
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {(
+                    [
+                      { id: 'ceil_100', label: '100円単位' },
+                      { id: 'ceil_10', label: '10円単位' },
+                      { id: 'exact', label: '1円単位' },
+                    ] as const
+                  ).map((unit) => (
+                    <button
+                      key={unit.id}
+                      type="button"
+                      onClick={() => setBillRounding(unit.id)}
+                      className={`min-h-[28px] px-2.5 rounded-full text-[11px] font-bold cursor-pointer ${
+                        billRounding === unit.id
+                          ? 'bg-[#06C755] text-white'
+                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                      }`}
+                    >
+                      {unit.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-3 py-2 flex items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-extrabold text-[#059642] tabular-nums">
+                      1人あたり ¥{splitBillSummary.perPersonYen.toLocaleString('ja-JP')}
+                    </p>
+                    {splitBillSummary.remainderYen > 0 && (
+                      <p className="text-[10px] text-emerald-800 tabular-nums">
+                        集金計 ¥{splitBillSummary.totalCollectedYen.toLocaleString('ja-JP')} ／
+                        お釣り・余り +¥{splitBillSummary.remainderYen.toLocaleString('ja-JP')}
+                      </p>
+                    )}
+                  </div>
+                  {onSendTextDirect && splitBillSummary.perPersonYen > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const ppl = Math.max(1, Math.round(Number(billPeopleInput) || 1));
+                        const totalVal = Math.max(0, Math.round(Number(billTotalInput) || 0));
+                        void onSendTextDirect(
+                          `🧾 【割り勘計算】合計 ¥${totalVal.toLocaleString('ja-JP')} ÷ ${ppl}人 ＝ **1人あたり ¥${splitBillSummary.perPersonYen.toLocaleString('ja-JP')}**${splitBillSummary.remainderYen > 0 ? `（お釣り・余り +¥${splitBillSummary.remainderYen.toLocaleString('ja-JP')}）` : ''}`
+                        );
+                        onClose();
+                      }}
+                      className="min-h-[32px] px-2.5 rounded-lg bg-[#06C755] hover:bg-[#05b34c] text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer shrink-0"
+                    >
+                      <Send className="w-3 h-3" aria-hidden="true" />
+                      <span>送信</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Convenience Widget: Focus / Pomodoro Timer */}
+              <div
+                data-testid="room-timer-card"
+                className="bg-white border border-slate-200 rounded-2xl p-3.5 space-y-2.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Timer className="w-4 h-4 text-sky-600" aria-hidden="true" />
+                    <h3 className="text-xs font-bold text-slate-800">集中ポモドーロタイマー</h3>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    {[5, 15, 25].map((min) => (
+                      <button
+                        key={min}
+                        type="button"
+                        onClick={() => {
+                          setFocusRunning(false);
+                          setFocusMinutes(min);
+                          setFocusRemainingSec(min * 60);
+                        }}
+                        className={`min-h-[26px] px-2 rounded-lg text-[10px] font-bold cursor-pointer ${
+                          focusMinutes === min
+                            ? 'bg-sky-600 text-white'
+                            : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                        }`}
+                      >
+                        {min}分
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="rounded-xl bg-slate-900 text-white p-3 flex items-center justify-between gap-2">
+                  <div>
+                    <p className="text-2xl font-black tabular-nums tracking-tight">
+                      {formatCallDuration(focusRemainingSec)}
+                    </p>
+                    <p className="text-[10px] text-slate-300">
+                      {focusRemainingSec === 0
+                        ? 'お疲れさまです！タイマー完了'
+                        : focusRunning
+                          ? '集中カウントダウン中...'
+                          : `${focusMinutes}分セット待機中`}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (focusRemainingSec === 0) {
+                          setFocusRemainingSec(focusMinutes * 60);
+                        }
+                        setFocusRunning((prev) => !prev);
+                      }}
+                      aria-label={focusRunning ? 'タイマーを一時停止' : 'タイマーを開始'}
+                      className="min-h-[34px] px-3 rounded-xl bg-[#06C755] hover:bg-[#05b34c] text-white text-xs font-bold flex items-center gap-1 cursor-pointer"
+                    >
+                      {focusRunning ? (
+                        <>
+                          <Pause className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>停止</span>
+                        </>
+                      ) : (
+                        <>
+                          <Play className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>開始</span>
+                        </>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFocusRunning(false);
+                        setFocusRemainingSec(focusMinutes * 60);
+                      }}
+                      aria-label="タイマーをリセット"
+                      className="min-h-[34px] px-2.5 rounded-xl bg-white/15 hover:bg-white/25 text-white text-xs font-bold flex items-center cursor-pointer"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                </div>
+                {onSendTextDirect && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void onSendTextDirect(
+                        `⏱️ 【集中タイマー宣言】これから ${focusMinutes}分間 作業・勉強に集中します！`
+                      );
+                      onClose();
+                    }}
+                    className="w-full min-h-[34px] rounded-xl bg-sky-50 hover:bg-sky-100 border border-sky-200 text-sky-800 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <Send className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>「{focusMinutes}分集中します」をトークに送る</span>
+                  </button>
                 )}
               </div>
             </div>

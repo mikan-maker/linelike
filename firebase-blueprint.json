@@ -618,6 +618,96 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["userId", "roomId", "nickname", "avatarUrl", "lastActiveAtMs", "updatedAt"]
+    },
+    "FriendRequest": {
+      "title": "FriendRequest",
+      "description": "Friend request between two registered users awaiting approval or approved.",
+      "type": "object",
+      "properties": {
+        "requestId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "scope": { "type": "string", "enum": ["global"] },
+        "fromUserId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "fromNickname": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "fromStatusMessage": { "type": "string", "minLength": 0, "maxLength": 100 },
+        "fromAvatarUrl": { "type": "string", "minLength": 0, "maxLength": 180000 },
+        "fromIsOwner": { "type": "boolean" },
+        "fromIsVip": { "type": "boolean" },
+        "fromOwnerStyle": { "type": "string", "minLength": 0, "maxLength": 32 },
+        "fromOwnerTitle": { "type": "string", "minLength": 0, "maxLength": 24 },
+        "toUserId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "toNickname": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "toStatusMessage": { "type": "string", "minLength": 0, "maxLength": 100 },
+        "toAvatarUrl": { "type": "string", "minLength": 0, "maxLength": 180000 },
+        "toIsOwner": { "type": "boolean" },
+        "toIsVip": { "type": "boolean" },
+        "toOwnerStyle": { "type": "string", "minLength": 0, "maxLength": 32 },
+        "toOwnerTitle": { "type": "string", "minLength": 0, "maxLength": 24 },
+        "roomId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "status": { "type": "string", "enum": ["pending", "accepted", "declined"] },
+        "createdAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "requestId", "scope", "fromUserId", "fromNickname", "fromStatusMessage", "fromAvatarUrl",
+        "toUserId", "toNickname", "toStatusMessage", "toAvatarUrl",
+        "roomId", "status", "createdAtMs", "createdAt", "updatedAt"
+      ]
+    },
+    "VoomPost": {
+      "title": "VoomPost",
+      "description": "LINE VOOM image-only story or photo/status post (no video).",
+      "type": "object",
+      "properties": {
+        "postId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "scope": { "type": "string", "enum": ["global"] },
+        "kind": { "type": "string", "enum": ["story", "post"] },
+        "authorId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "authorName": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "authorAvatarUrl": { "type": "string", "minLength": 0, "maxLength": 180000 },
+        "authorIsOwner": { "type": "boolean" },
+        "authorIsVip": { "type": "boolean" },
+        "authorOwnerStyle": { "type": "string", "minLength": 0, "maxLength": 32 },
+        "authorOwnerTitle": { "type": "string", "minLength": 0, "maxLength": 24 },
+        "authorOwnerEpoch": { "type": "number" },
+        "caption": { "type": "string", "minLength": 0, "maxLength": 500 },
+        "imageUrl": { "type": "string", "minLength": 0, "maxLength": 350000 },
+        "likes": { "type": "object", "description": "Map of userId to true (max 100 entries)." },
+        "commentCount": { "type": "number" },
+        "expiresAtMs": { "type": "number" },
+        "createdAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "postId", "scope", "kind", "authorId", "authorName", "authorAvatarUrl",
+        "caption", "imageUrl", "likes", "commentCount", "expiresAtMs", "createdAtMs",
+        "createdAt", "updatedAt"
+      ]
+    },
+    "VoomComment": {
+      "title": "VoomComment",
+      "description": "Comment under a LINE VOOM post.",
+      "type": "object",
+      "properties": {
+        "commentId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "postId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "authorId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "authorName": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "authorAvatarUrl": { "type": "string", "minLength": 0, "maxLength": 180000 },
+        "authorIsOwner": { "type": "boolean" },
+        "authorIsVip": { "type": "boolean" },
+        "authorOwnerStyle": { "type": "string", "minLength": 0, "maxLength": 32 },
+        "authorOwnerTitle": { "type": "string", "minLength": 0, "maxLength": 24 },
+        "authorOwnerEpoch": { "type": "number" },
+        "text": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "createdAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "commentId", "postId", "authorId", "authorName", "authorAvatarUrl",
+        "text", "createdAtMs", "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -684,6 +774,18 @@
     "/bans/{userId}": {
       "schema": { "$ref": "#/entities/UserBan" },
       "description": "Global timed or permanent ban records managed by Owners."
+    },
+    "/friendRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/FriendRequest" },
+      "description": "Friend request workflow records awaiting approval or completed."
+    },
+    "/voomPosts/{postId}": {
+      "schema": { "$ref": "#/entities/VoomPost" },
+      "description": "Image-only VOOM stories and timeline posts."
+    },
+    "/voomPosts/{postId}/comments/{commentId}": {
+      "schema": { "$ref": "#/entities/VoomComment" },
+      "description": "Comments under VOOM posts."
     }
   }
 }
