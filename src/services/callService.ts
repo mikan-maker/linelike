@@ -1,18 +1,12 @@
 import {
-  collection,
-  doc,
-  limit,
-  onSnapshot,
-  query,
-  serverTimestamp,
-  setDoc,
-  Timestamp,
-  updateDoc,
-  where,
-  type Unsubscribe,
-} from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../firebase';
+  formatSupabaseError,
+  requireSupabase,
+  supabase,
+  throwSupabaseError,
+} from '../supabase';
 import { generateRandomId, sanitizeNickname, type CallSession } from '../utils/chatLogic';
+import { mapCallSessionRow, type DbRow } from './supabaseMappers';
+import { subscribeSupabaseQuery } from './supabaseRealtime';
 
 const ICE_SERVERS: RTCConfiguration = {
   iceServers: [
@@ -21,59 +15,152 @@ const ICE_SERVERS: RTCConfiguration = {
   ],
 };
 
-function toMillis(val: unknown): number {
-  if (val instanceof Timestamp) return val.toMillis();
-  if (typeof val === 'number' && Number.isFinite(val)) return val;
-  return Date.now();
-}
-
 export function subscribeToRoomCalls(
   roomDocId: string,
   onCalls: (calls: CallSession[]) => void
-): Unsubscribe {
-  const q = query(
-    collection(db, 'rooms', roomDocId, 'calls'),
-    where('roomId', '==', roomDocId),
-    limit(10)
-  );
-
-  return onSnapshot(
-    q,
-    (snap) => {
-      const list: CallSession[] = snap.docs.map((d) => {
-        const data = d.data();
-        const status =
-          data.status === 'connected' || data.status === 'ended' || data.status === 'declined'
-            ? data.status
-            : 'ringing';
-        const callType = data.callType === 'video' ? 'video' : 'audio';
-        return {
-          callId: typeof data.callId === 'string' ? data.callId : d.id,
-          roomId: typeof data.roomId === 'string' ? data.roomId : roomDocId,
-          callerId: typeof data.callerId === 'string' ? data.callerId : '',
-          callerName: typeof data.callerName === 'string' ? data.callerName : '相手',
-          calleeId: typeof data.calleeId === 'string' ? data.calleeId : '',
-          callType,
-          status,
-          offerSdp: typeof data.offerSdp === 'string' ? data.offerSdp : '',
-          answerSdp: typeof data.answerSdp === 'string' ? data.answerSdp : '',
-          createdAtMs: toMillis(data.createdAt),
-          updatedAtMs: toMillis(data.updatedAt),
-        };
-      });
-      list.sort((a, b) => b.createdAtMs - a.createdAtMs);
-      onCalls(list);
+): () => void {
+  return subscribeSupabaseQuery({
+    channelName: `calls_${roomDocId}`,
+    table: 'calls',
+    filter: `room_id=eq.${roomDocId}`,
+    fetcher: async () => {
+      const client = requireSupabase();
+      const { data, error } = await client
+        .from('calls')
+        .select('*')
+        .eq('room_id', roomDocId)
+        .order('created_at_ms', { ascending: false })
+        .limit(10);
+      if (error) throw error;
+      return ((data ?? []) as DbRow[])
+        .map((row) => mapCallSessionRow(row, roomDocId))
+        .sort((a, b) => b.createdAtMs - a.createdAtMs);
     },
-    (error) => {
-      console.warn('Call subscription error:', error);
-    }
-  );
+    onData: onCalls,
+    onError: (err) => {
+      console.warn('Call subscription warning:', err.message);
+    },
+    fallbackPollMs: 2500,
+  });
 }
 
 export interface ActiveCallHandle {
   callId: string;
   pc: RTCPeerConnection;
   cleanup: () => void;
+}
+
+function subscribeToCallSessionRow(
+  callId: string,
+  onRow: (row: DbRow) => void
+): () => void {
+  const client = supabase;
+  if (!client) return () => {};
+
+  let disposed = false;
+  const fetchRow = async () => {
+    if (disposed) return;
+    const { data } = await client
+      .from('calls')
+      .select('*')
+      .eq('call_id', callId)
+      .maybeSingle();
+    if (!disposed && data) {
+      onRow(data as DbRow);
+    }
+  };
+
+  void fetchRow();
+
+  const ch = client
+    .channel(`call_row_${callId}_${Date.now()}`)
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: 'calls', filter: `call_id=eq.${callId}` },
+      (payload) => {
+        if (payload.new && typeof payload.new === 'object') {
+          onRow(payload.new as DbRow);
+        } else {
+          void fetchRow();
+        }
+      }
+    )
+    .subscribe();
+
+  const timer = window.setInterval(() => {
+    void fetchRow();
+  }, 2500);
+
+  return () => {
+    disposed = true;
+    window.clearInterval(timer);
+    void client.removeChannel(ch);
+  };
+}
+
+function subscribeToRemoteIceCandidates(
+  callId: string,
+  expectedRole: 'caller' | 'callee',
+  onCandidate: (candidate: RTCIceCandidateInit) => void
+): () => void {
+  const client = supabase;
+  if (!client) return () => {};
+
+  let disposed = false;
+  const seenIds = new Set<string>();
+
+  const processRows = (rows: DbRow[]) => {
+    for (const c of rows) {
+      const candId = typeof c.id === 'string' ? c.id : '';
+      if (c.role !== expectedRole || typeof c.candidate !== 'string') continue;
+      if (candId && seenIds.has(candId)) continue;
+      if (candId) seenIds.add(candId);
+      onCandidate({
+        candidate: c.candidate,
+        sdpMid: typeof c.sdp_mid === 'string' ? c.sdp_mid : '',
+        sdpMLineIndex: typeof c.sdp_m_line_index === 'number' ? c.sdp_m_line_index : 0,
+      });
+    }
+  };
+
+  const fetchCandidates = async () => {
+    if (disposed) return;
+    const { data } = await client
+      .from('call_candidates')
+      .select('*')
+      .eq('call_id', callId)
+      .eq('role', expectedRole)
+      .order('created_at_ms', { ascending: true })
+      .limit(100);
+    if (!disposed && Array.isArray(data)) {
+      processRows(data as DbRow[]);
+    }
+  };
+
+  void fetchCandidates();
+
+  const ch = client
+    .channel(`call_ice_${callId}_${expectedRole}_${Date.now()}`)
+    .on(
+      'postgres_changes',
+      { event: 'INSERT', schema: 'public', table: 'call_candidates', filter: `call_id=eq.${callId}` },
+      (payload) => {
+        if (payload.new && typeof payload.new === 'object') {
+          processRows([payload.new as DbRow]);
+        }
+      }
+    )
+    .subscribe();
+
+  const timer = window.setInterval(() => {
+    void fetchCandidates();
+  }, 2500);
+
+  return () => {
+    disposed = true;
+    window.clearInterval(timer);
+    void client.removeChannel(ch);
+  };
 }
 
 export async function startCall(params: {
@@ -94,6 +181,7 @@ export async function startCall(params: {
     onRemoteStream,
     onStateChange,
   } = params;
+  const client = requireSupabase();
   const callId = generateRandomId('call');
   const pc = new RTCPeerConnection(ICE_SERVERS);
   const remoteStream = new MediaStream();
@@ -113,16 +201,15 @@ export async function startCall(params: {
     if (!event.candidate) return;
     const candId = generateRandomId('ice');
     try {
-      await setDoc(
-        doc(db, 'rooms', roomDocId, 'calls', callId, 'callerCandidates', candId),
-        {
-          callId,
-          candidate: event.candidate.candidate,
-          sdpMid: event.candidate.sdpMid ?? '',
-          sdpMLineIndex: event.candidate.sdpMLineIndex ?? 0,
-          createdAt: serverTimestamp(),
-        }
-      );
+      await client.from('call_candidates').insert({
+        id: candId,
+        call_id: callId,
+        role: 'caller',
+        candidate: event.candidate.candidate,
+        sdp_mid: event.candidate.sdpMid ?? '',
+        sdp_m_line_index: event.candidate.sdpMLineIndex ?? 0,
+        created_at_ms: Date.now(),
+      });
     } catch {
       // Ignore ICE write failures on hangup
     }
@@ -131,69 +218,52 @@ export async function startCall(params: {
   const offer = await pc.createOffer();
   await pc.setLocalDescription(offer);
 
-  const callPath = `rooms/${roomDocId}/calls/${callId}`;
-  try {
-    await setDoc(doc(db, 'rooms', roomDocId, 'calls', callId), {
-      callId,
-      roomId: roomDocId,
-      callerId,
-      callerName: sanitizeNickname(callerName) || 'ゲスト',
-      calleeId: '',
-      callType,
+  const nowMs = Date.now();
+  const { error } = await client.from('calls').upsert(
+    {
+      call_id: callId,
+      room_id: roomDocId,
+      caller_id: callerId,
+      caller_name: sanitizeNickname(callerName) || 'ゲスト',
+      callee_id: '',
+      call_type: callType,
       status: 'ringing',
-      offerSdp: JSON.stringify(offer).slice(0, 20000),
-      answerSdp: '',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
+      offer_sdp: JSON.stringify(offer).slice(0, 20000),
+      answer_sdp: '',
+      created_at_ms: nowMs,
+      updated_at_ms: nowMs,
+    },
+    { onConflict: 'call_id' }
+  );
+
+  if (error) {
     pc.close();
-    handleFirestoreError(error, OperationType.CREATE, callPath);
+    throwSupabaseError(error, '通話開始');
   }
 
   let answerApplied = false;
-  const unsubCall = onSnapshot(doc(db, 'rooms', roomDocId, 'calls', callId), async (snap) => {
-    if (!snap.exists()) return;
-    const data = snap.data();
+  const unsubCall = subscribeToCallSessionRow(callId, async (data) => {
     const status = data.status as CallSession['status'];
-    onStateChange(status);
+    if (status) {
+      onStateChange(status);
+    }
 
-    if (!answerApplied && typeof data.answerSdp === 'string' && data.answerSdp) {
+    if (!answerApplied && typeof data.answer_sdp === 'string' && data.answer_sdp) {
       answerApplied = true;
       try {
-        const parsed = JSON.parse(data.answerSdp) as RTCSessionDescriptionInit;
+        const parsed = JSON.parse(data.answer_sdp) as RTCSessionDescriptionInit;
         if (!pc.currentRemoteDescription) {
           await pc.setRemoteDescription(new RTCSessionDescription(parsed));
         }
       } catch (e) {
-        console.warn('Failed to set remote answer SDP:', e);
+        console.warn('Failed to set remote answer SDP:', formatSupabaseError(e));
       }
     }
   });
 
-  const unsubCalleeIce = onSnapshot(
-    query(
-      collection(db, 'rooms', roomDocId, 'calls', callId, 'calleeCandidates'),
-      where('callId', '==', callId),
-      limit(100)
-    ),
-    (snap) => {
-      snap.docChanges().forEach((change) => {
-        if (change.type === 'added') {
-          const c = change.doc.data();
-          if (typeof c.candidate === 'string') {
-            void pc.addIceCandidate(
-              new RTCIceCandidate({
-                candidate: c.candidate,
-                sdpMid: typeof c.sdpMid === 'string' ? c.sdpMid : '',
-                sdpMLineIndex: typeof c.sdpMLineIndex === 'number' ? c.sdpMLineIndex : 0,
-              })
-            );
-          }
-        }
-      });
-    }
-  );
+  const unsubCalleeIce = subscribeToRemoteIceCandidates(callId, 'callee', (candidate) => {
+    void pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {});
+  });
 
   return {
     callId,
@@ -214,7 +284,8 @@ export async function answerCall(params: {
   onRemoteStream: (stream: MediaStream) => void;
   onStateChange: (status: CallSession['status']) => void;
 }): Promise<ActiveCallHandle> {
-  const { roomDocId, call, calleeId, localStream, onRemoteStream, onStateChange } = params;
+  const { call, calleeId, localStream, onRemoteStream, onStateChange } = params;
+  const client = requireSupabase();
   const pc = new RTCPeerConnection(ICE_SERVERS);
   const remoteStream = new MediaStream();
 
@@ -233,16 +304,15 @@ export async function answerCall(params: {
     if (!event.candidate) return;
     const candId = generateRandomId('ice');
     try {
-      await setDoc(
-        doc(db, 'rooms', roomDocId, 'calls', call.callId, 'calleeCandidates', candId),
-        {
-          callId: call.callId,
-          candidate: event.candidate.candidate,
-          sdpMid: event.candidate.sdpMid ?? '',
-          sdpMLineIndex: event.candidate.sdpMLineIndex ?? 0,
-          createdAt: serverTimestamp(),
-        }
-      );
+      await client.from('call_candidates').insert({
+        id: candId,
+        call_id: call.callId,
+        role: 'callee',
+        candidate: event.candidate.candidate,
+        sdp_mid: event.candidate.sdpMid ?? '',
+        sdp_m_line_index: event.candidate.sdpMLineIndex ?? 0,
+        created_at_ms: Date.now(),
+      });
     } catch {
       // Ignore ICE write failures on hangup
     }
@@ -253,44 +323,31 @@ export async function answerCall(params: {
   const answer = await pc.createAnswer();
   await pc.setLocalDescription(answer);
 
-  await updateDoc(doc(db, 'rooms', roomDocId, 'calls', call.callId), {
-    calleeId,
-    status: 'connected',
-    answerSdp: JSON.stringify(answer).slice(0, 20000),
-    updatedAt: serverTimestamp(),
+  const { error } = await client
+    .from('calls')
+    .update({
+      callee_id: calleeId,
+      status: 'connected',
+      answer_sdp: JSON.stringify(answer).slice(0, 20000),
+      updated_at_ms: Date.now(),
+    })
+    .eq('call_id', call.callId);
+
+  if (error) {
+    pc.close();
+    throwSupabaseError(error, '通話応答');
+  }
+
+  const unsubCall = subscribeToCallSessionRow(call.callId, (data) => {
+    const status = data.status as CallSession['status'];
+    if (status) {
+      onStateChange(status);
+    }
   });
 
-  const unsubCall = onSnapshot(
-    doc(db, 'rooms', roomDocId, 'calls', call.callId),
-    (snap) => {
-      if (!snap.exists()) return;
-      onStateChange(snap.data().status as CallSession['status']);
-    }
-  );
-
-  const unsubCallerIce = onSnapshot(
-    query(
-      collection(db, 'rooms', roomDocId, 'calls', call.callId, 'callerCandidates'),
-      where('callId', '==', call.callId),
-      limit(100)
-    ),
-    (snap) => {
-      snap.docChanges().forEach((change) => {
-        if (change.type === 'added') {
-          const c = change.doc.data();
-          if (typeof c.candidate === 'string') {
-            void pc.addIceCandidate(
-              new RTCIceCandidate({
-                candidate: c.candidate,
-                sdpMid: typeof c.sdpMid === 'string' ? c.sdpMid : '',
-                sdpMLineIndex: typeof c.sdpMLineIndex === 'number' ? c.sdpMLineIndex : 0,
-              })
-            );
-          }
-        }
-      });
-    }
-  );
+  const unsubCallerIce = subscribeToRemoteIceCandidates(call.callId, 'caller', (candidate) => {
+    void pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {});
+  });
 
   return {
     callId: call.callId,
@@ -332,17 +389,21 @@ export async function switchCameraFacingMode(
 }
 
 export async function updateCallStatus(
-  roomDocId: string,
+  _roomDocId: string,
   callId: string,
   status: 'ended' | 'declined'
 ): Promise<void> {
   try {
-    await updateDoc(doc(db, 'rooms', roomDocId, 'calls', callId), {
-      status,
-      updatedAt: serverTimestamp(),
-    });
+    const client = requireSupabase();
+    await client
+      .from('calls')
+      .update({
+        status,
+        updated_at_ms: Date.now(),
+      })
+      .eq('call_id', callId);
   } catch {
-    // Non-fatal if call doc already removed
+    // Non-fatal if call row already removed
   }
 }
 
@@ -443,7 +504,6 @@ export function createVideoAudioRecorder(
     ctx2d.fillStyle = '#0F172A';
     ctx2d.fillRect(0, 0, canvas.width, canvas.height);
 
-    // Draw remote video cover, or fallback to local if remote not yet connected
     const primaryVid =
       remoteVid.readyState >= 2 && remoteVid.videoWidth > 0 ? remoteVid : localVid;
     if (primaryVid.readyState >= 2 && primaryVid.videoWidth > 0) {
@@ -455,7 +515,6 @@ export function createVideoAudioRecorder(
       ctx2d.drawImage(primaryVid, (canvas.width - dw) / 2, (canvas.height - dh) / 2, dw, dh);
     }
 
-    // Draw local PiP in top-left if remote is primary
     if (primaryVid === remoteVid && localVid.readyState >= 2 && localVid.videoWidth > 0) {
       const pipW = 160;
       const pipH = 220;

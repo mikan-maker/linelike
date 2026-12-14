@@ -113,6 +113,7 @@ import {
   type UserBanRecord,
 } from '../utils/chatLogic';
 import { generateAiChatResponse, generateAiSmartReplies } from '../services/aiService';
+import { inferMediaKindFromFileOrUrl } from '../services/kukuMediaService';
 import {
   getNotificationPermissionState,
   showChatOsNotification,
@@ -222,6 +223,7 @@ export function TalkRoomScreen({
   const [typingNames, setTypingNames] = useState<string[]>([]);
   const [isLoadingMessages, setIsLoadingMessages] = useState(true);
   const [isUploadingImage, setIsUploadingImage] = useState(false);
+  const [imageUploadProgress, setImageUploadProgress] = useState(0);
   const [isUploadingVideo, setIsUploadingVideo] = useState(false);
   const [videoUploadProgress, setVideoUploadProgress] = useState(0);
   const [isUploadingVoice, setIsUploadingVoice] = useState(false);
@@ -271,6 +273,7 @@ export function TalkRoomScreen({
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const prevMessageCountRef = useRef<number>(0);
+  const prevLatestMessageIdRef = useRef<string | null>(null);
   const initialLastReadMsRef = useRef<number>(loadRoomReadMap()[roomId] ?? 0);
   const markingIdsRef = useRef<Set<string>>(new Set());
   const expiringIdsRef = useRef<Set<string>>(new Set());
@@ -320,6 +323,7 @@ export function TalkRoomScreen({
     setWallpaperId(loadRoomWallpaper(roomId));
     initialLastReadMsRef.current = loadRoomReadMap()[roomId] ?? 0;
     prevMessageCountRef.current = 0;
+    prevLatestMessageIdRef.current = null;
     onMessagesChange?.([]);
     onPresenceChange?.([]);
     onRoomMetaChange?.(null);
@@ -382,7 +386,7 @@ export function TalkRoomScreen({
         if (!active) return;
         console.error(err);
         setIsLoadingMessages(false);
-        setErrorBanner('メッセージのリアルタイム同期に失敗しました。');
+        setErrorBanner(err?.message?.trim() || 'メッセージのリアルタイム同期に失敗しました。');
       }
     );
 
@@ -494,66 +498,108 @@ export function TalkRoomScreen({
     return () => window.clearInterval(interval);
   }, [hasActiveTimers, imageSpamBanner?.status, messages, needsLiveTicker, roomId]);
 
+  const showScrollDownRef = useRef(showScrollDown);
+  showScrollDownRef.current = showScrollDown;
+
   // Auto-scroll to bottom & play receive sound on new incoming messages
   const scrollToBottom = useCallback((smooth = true) => {
     setUnreadWhileScrolledCount(0);
-    const container = scrollContainerRef.current;
-    if (!container) return;
-    container.scrollTo({
-      top: container.scrollHeight,
-      behavior: smooth ? 'smooth' : 'auto',
+    const runScroll = () => {
+      const container = scrollContainerRef.current;
+      if (!container) return;
+      container.scrollTo({
+        top: container.scrollHeight,
+        behavior: smooth ? 'smooth' : 'auto',
+      });
+    };
+    window.requestAnimationFrame(() => {
+      runScroll();
+      if (!smooth) {
+        // Initial room load: second rAF guarantees images/stickers/replies have settled
+        window.requestAnimationFrame(runScroll);
+      }
     });
   }, []);
+
+  useEffect(() => {
+    const container = scrollContainerRef.current;
+    if (!container || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      if (!showScrollDownRef.current) {
+        container.scrollTo({ top: container.scrollHeight, behavior: 'auto' });
+      }
+    });
+    ro.observe(container);
+    return () => ro.disconnect();
+  }, [roomId]);
 
   const isMuted = mutedRoomIds.includes(roomId);
 
   useEffect(() => {
     const prevCount = prevMessageCountRef.current;
-    if (messages.length > prevCount) {
-      if (prevCount === 0 || !showScrollDown) {
+    const prevLatestId = prevLatestMessageIdRef.current;
+    const latest = messages[messages.length - 1] ?? null;
+    const hasNewTail =
+      Boolean(latest) &&
+      (prevCount === 0 || latest!.id !== prevLatestId || messages.length > prevCount);
+
+    if (hasNewTail && latest) {
+      if (prevCount === 0 || !showScrollDown || latest.senderId === profile.userId) {
         scrollToBottom(prevCount > 0);
       } else {
-        const added = messages.slice(prevCount).filter((m) => m.senderId !== profile.userId);
-        if (added.length > 0) {
-          setUnreadWhileScrolledCount((c) => c + added.length);
+        let addedIncomingCount = 0;
+        if (prevLatestId) {
+          const prevIdx = messages.findIndex((m) => m.id === prevLatestId);
+          const addedSlice = prevIdx >= 0 ? messages.slice(prevIdx + 1) : [latest];
+          addedIncomingCount = addedSlice.filter((m) => m.senderId !== profile.userId).length;
+        } else if (messages.length > prevCount) {
+          addedIncomingCount = messages
+            .slice(prevCount)
+            .filter((m) => m.senderId !== profile.userId).length;
+        }
+        if (addedIncomingCount > 0) {
+          setUnreadWhileScrolledCount((c) => c + addedIncomingCount);
         }
       }
-      if (prevCount > 0) {
-        const latest = messages[messages.length - 1];
-        if (latest && latest.senderId !== profile.userId && !isMuted) {
-          if (preferences.soundEffectsEnabled) {
-            playReceiveChimeSound();
-          }
-          if (
-            roomType === 'passphrase' &&
-            shouldNotifyIncomingMessage({
-              enabled: preferences.desktopNotificationsEnabled,
-              permission: getNotificationPermissionState(),
-              roomId,
-              activeRoomId: roomId,
-              lastSenderId: latest.senderId,
-              myUserId: profile.userId,
-              lastMessageAtMs: latest.createdAtMs,
-              previousSeenAtMs: 0,
-              isDocumentHidden: document.visibilityState !== 'visible',
-              hasWindowFocus: typeof document.hasFocus === 'function' ? document.hasFocus() : true,
-              isMuted,
-              isKeepMemo: false,
-            })
-          ) {
-            void showChatOsNotification({
-              title: `${roomName} (${latest.senderName})`,
-              body: getMessagePreviewText(latest) || '新しいメッセージ',
-              tag: `room_${roomId}`,
-              roomId,
-              roomName,
-              roomType,
-            });
-          }
+      if (
+        prevCount > 0 &&
+        latest.id !== prevLatestId &&
+        latest.senderId !== profile.userId &&
+        !isMuted
+      ) {
+        if (preferences.soundEffectsEnabled) {
+          playReceiveChimeSound();
+        }
+        if (
+          roomType === 'passphrase' &&
+          shouldNotifyIncomingMessage({
+            enabled: preferences.desktopNotificationsEnabled,
+            permission: getNotificationPermissionState(),
+            roomId,
+            activeRoomId: roomId,
+            lastSenderId: latest.senderId,
+            myUserId: profile.userId,
+            lastMessageAtMs: latest.createdAtMs,
+            previousSeenAtMs: 0,
+            isDocumentHidden: document.visibilityState !== 'visible',
+            hasWindowFocus: typeof document.hasFocus === 'function' ? document.hasFocus() : true,
+            isMuted,
+            isKeepMemo: false,
+          })
+        ) {
+          void showChatOsNotification({
+            title: `${roomName} (${latest.senderName})`,
+            body: getMessagePreviewText(latest) || '新しいメッセージ',
+            tag: `room_${roomId}`,
+            roomId,
+            roomName,
+            roomType,
+          });
         }
       }
     }
     prevMessageCountRef.current = messages.length;
+    prevLatestMessageIdRef.current = latest?.id ?? null;
   }, [
     isMuted,
     messages,
@@ -1040,7 +1086,7 @@ export function TalkRoomScreen({
 
   const handleSendImage = async (file: File) => {
     if (!assertCanCompose()) return;
-    if (!file.type.startsWith('image/')) {
+    if (inferMediaKindFromFileOrUrl(file.name, file.type) !== 'image') {
       showToast('画像ファイルのみ送信できます');
       return;
     }
@@ -1052,12 +1098,14 @@ export function TalkRoomScreen({
     }
 
     setIsUploadingImage(true);
+    setImageUploadProgress(0);
     try {
       await sendImageMessage({
         roomDocId: roomId,
         roomName,
         senderProfile: profile,
         file,
+        onProgress: (pct) => setImageUploadProgress(pct),
         replyTo: replyingTo,
         ttlSeconds: disappearingTtlSec,
       });
@@ -1076,6 +1124,7 @@ export function TalkRoomScreen({
       showToast(err instanceof Error ? err.message : '画像の送信に失敗しました');
     } finally {
       setIsUploadingImage(false);
+      setImageUploadProgress(0);
     }
   };
 
@@ -1995,6 +2044,7 @@ export function TalkRoomScreen({
         replyingTo={replyingTo}
         isStickerOpen={isStickerOpen}
         isUploadingImage={isUploadingImage}
+        imageUploadProgress={imageUploadProgress}
         isUploadingVideo={isUploadingVideo}
         videoUploadProgress={videoUploadProgress}
         isUploadingVoice={isUploadingVoice}

@@ -184,15 +184,33 @@ export function validateUploadSize(raw: unknown): number | null {
 }
 
 export function extractDownloadDirectUrl(html: string): string | null {
+  const cleanCandidate = (raw: string): string =>
+    raw.replace(/&amp;/gi, '&').trim();
+
   const directMatch = html.match(/downloadDirect\s*\(\s*["']([^"']+)["']\s*\)/i);
-  if (directMatch?.[1] && isAllowedFilenowDirectUrl(directMatch[1])) {
-    return directMatch[1].trim();
+  if (directMatch?.[1]) {
+    const candidate = cleanCandidate(directMatch[1]);
+    if (isAllowedFilenowDirectUrl(candidate)) {
+      return candidate;
+    }
+  }
+  const tagOrAttrMatch = html.match(
+    /(?:href|src)\s*=\s*["'](https:\/\/(?:[a-z0-9-]+\.)?filenowsv\.com\/files\/[^"'\s<>]+)["']/i
+  );
+  if (tagOrAttrMatch?.[1]) {
+    const candidate = cleanCandidate(tagOrAttrMatch[1]);
+    if (isAllowedFilenowDirectUrl(candidate)) {
+      return candidate;
+    }
   }
   const fallbackMatch = html.match(
-    /https:\/\/[a-z0-9.-]+\.filenowsv\.com\/files\/[^\s"'<>]+/i
+    /https:\/\/(?:[a-z0-9-]+\.)?filenowsv\.com\/files\/[^\s"'<>]+/i
   );
-  if (fallbackMatch?.[0] && isAllowedFilenowDirectUrl(fallbackMatch[0])) {
-    return fallbackMatch[0].trim();
+  if (fallbackMatch?.[0]) {
+    const candidate = cleanCandidate(fallbackMatch[0]);
+    if (isAllowedFilenowDirectUrl(candidate)) {
+      return candidate;
+    }
   }
   return null;
 }
@@ -210,6 +228,37 @@ export function inferMediaKindFromFilenameOrUrl(
   return 'unknown';
 }
 
+export function resolveSafeKukuRedirectUrl(
+  currentUrl: string,
+  locationHeader: string | null
+): string | null {
+  if (!locationHeader) return null;
+  let nextUrl: URL;
+  try {
+    nextUrl = new URL(locationHeader.trim(), currentUrl);
+  } catch {
+    return null;
+  }
+  if (nextUrl.protocol !== 'https:' || nextUrl.username || nextUrl.password) {
+    return null;
+  }
+  const host = nextUrl.hostname.toLowerCase();
+  if (isPrivateOrLocalHostname(host)) return null;
+  if (
+    host === 'd.kuku.lu' ||
+    host.endsWith('.d.kuku.lu') ||
+    host === 'filenowsv.com' ||
+    host.endsWith('.filenowsv.com')
+  ) {
+    return nextUrl.toString();
+  }
+  return null;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 async function fetchWithTimeout(
   url: string,
   init: RequestInit
@@ -224,6 +273,37 @@ async function fetchWithTimeout(
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function fetchKukuFollowingSafeRedirects(
+  startUrl: string,
+  init: RequestInit,
+  maxRedirects = 3
+): Promise<{ res: Response; finalUrl: string }> {
+  let currentUrl = startUrl;
+  for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    const res = await fetchWithTimeout(currentUrl, {
+      ...init,
+      redirect: 'manual',
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const nextUrl = resolveSafeKukuRedirectUrl(currentUrl, res.headers.get('location'));
+      if (!nextUrl) {
+        return { res, finalUrl: currentUrl };
+      }
+      if (isAllowedFilenowDirectUrl(nextUrl)) {
+        return { res, finalUrl: nextUrl };
+      }
+      currentUrl = nextUrl;
+      continue;
+    }
+    return { res, finalUrl: currentUrl };
+  }
+  const lastRes = await fetchWithTimeout(currentUrl, {
+    ...init,
+    redirect: 'manual',
+  });
+  return { res: lastRes, finalUrl: currentUrl };
 }
 
 export async function executeKukuTicket(
@@ -245,153 +325,173 @@ export async function executeKukuTicket(
     };
   }
 
-  try {
-    const homeRes = await fetchWithTimeout('https://d.kuku.lu/', {
-      method: 'GET',
-      redirect: 'manual',
-      headers: {
-        'User-Agent': USER_AGENT,
-        Accept: 'text/html,application/xhtml+xml',
-      },
-    });
-    if (!homeRes.ok) {
-      return {
-        statusCode: 502,
-        payload: {
-          ok: false,
-          error: `d.kuku.lu への初期接続に失敗しました (HTTP ${homeRes.status})`,
-        },
-      };
+  let lastErrorResult: KukuHandlerResult = {
+    statusCode: 502,
+    payload: {
+      ok: false,
+      error: 'd.kuku.lu アップロード準備に失敗しました',
+    },
+  };
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (attempt > 0) {
+      await sleep(300);
     }
-
-    const cookieHeader = parseKukuCookies(readSetCookieHeaders(homeRes.headers));
-    const homeHtml = await homeRes.text();
-    const uuidMatch =
-      homeHtml.match(/uuid\s*[:=]\s*["']?([a-f0-9]{12,64})["']?/i) ||
-      homeHtml.match(/filenow_upload-s3\.js\.php\?[^"']*uuid=([a-f0-9]{12,64})/i);
-
-    const uuid = uuidMatch?.[1] ?? '';
-    if (!uuid) {
-      return {
-        statusCode: 502,
-        payload: {
-          ok: false,
-          error: 'd.kuku.lu のアップロードセッションID取得に失敗しました',
-        },
-      };
-    }
-
-    const jsRes = await fetchWithTimeout(
-      `https://d.kuku.lu/filenow_upload-s3.js.php?uuid=${encodeURIComponent(uuid)}&iframe=1`,
-      {
+    try {
+      const { res: homeRes } = await fetchKukuFollowingSafeRedirects('https://d.kuku.lu/', {
         method: 'GET',
-        redirect: 'manual',
         headers: {
           'User-Agent': USER_AGENT,
-          Referer: 'https://d.kuku.lu/',
-          ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+          Accept: 'text/html,application/xhtml+xml',
         },
+      });
+      if (!homeRes.ok) {
+        lastErrorResult = {
+          statusCode: 502,
+          payload: {
+            ok: false,
+            error: `d.kuku.lu への初期接続に失敗しました (HTTP ${homeRes.status})`,
+          },
+        };
+        continue;
       }
-    );
-    if (!jsRes.ok) {
-      return {
-        statusCode: 502,
-        payload: {
-          ok: false,
-          error: `d.kuku.lu トークン取得に失敗しました (HTTP ${jsRes.status})`,
-        },
-      };
-    }
 
-    const jsBody = await jsRes.text();
-    const csrfMatch = jsBody.match(/csrf_token_check\s*=\s*["']?([a-f0-9]{12,64})["']?/i);
-    const csrfToken = csrfMatch?.[1] ?? '';
-    if (!csrfToken) {
-      return {
-        statusCode: 502,
-        payload: {
-          ok: false,
-          error: 'd.kuku.lu のCSRFトークン解析に失敗しました',
-        },
-      };
-    }
+      const cookieHeader = parseKukuCookies(readSetCookieHeaders(homeRes.headers));
+      const homeHtml = await homeRes.text();
+      const uuidMatch =
+        homeHtml.match(/uuid\s*[:=]\s*["']?([a-f0-9]{12,64})["']?/i) ||
+        homeHtml.match(/filenow_upload-s3\.js\.php\?[^"']*uuid=([a-f0-9]{12,64})/i);
 
-    const uploadFilesJson = JSON.stringify({
-      '0': {
-        filename: fileName,
-        size,
-      },
-    });
-    const formBody = `action=getUploadURL&upload_files=${encodeURIComponent(uploadFilesJson)}`;
-
-    const ticketRes = await fetchWithTimeout(
-      `https://d.kuku.lu/_server.php?csrf_token_check=${encodeURIComponent(csrfToken)}`,
-      {
-        method: 'POST',
-        redirect: 'manual',
-        headers: {
-          'User-Agent': USER_AGENT,
-          Referer: 'https://d.kuku.lu/',
-          Origin: 'https://d.kuku.lu',
-          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-          ...(cookieHeader ? { Cookie: cookieHeader } : {}),
-        },
-        body: formBody,
+      const uuid = uuidMatch?.[1] ?? '';
+      if (!uuid) {
+        lastErrorResult = {
+          statusCode: 502,
+          payload: {
+            ok: false,
+            error: 'd.kuku.lu のアップロードセッションID取得に失敗しました',
+          },
+        };
+        continue;
       }
-    );
 
-    if (!ticketRes.ok) {
+      const jsRes = await fetchWithTimeout(
+        `https://d.kuku.lu/filenow_upload-s3.js.php?uuid=${encodeURIComponent(uuid)}&iframe=1`,
+        {
+          method: 'GET',
+          redirect: 'manual',
+          headers: {
+            'User-Agent': USER_AGENT,
+            Referer: 'https://d.kuku.lu/',
+            ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+          },
+        }
+      );
+      if (!jsRes.ok) {
+        lastErrorResult = {
+          statusCode: 502,
+          payload: {
+            ok: false,
+            error: `d.kuku.lu トークン取得に失敗しました (HTTP ${jsRes.status})`,
+          },
+        };
+        continue;
+      }
+
+      const jsBody = await jsRes.text();
+      const csrfMatch = jsBody.match(/csrf_token_check\s*=\s*["']?([a-f0-9]{12,64})["']?/i);
+      const csrfToken = csrfMatch?.[1] ?? '';
+      if (!csrfToken) {
+        lastErrorResult = {
+          statusCode: 502,
+          payload: {
+            ok: false,
+            error: 'd.kuku.lu のCSRFトークン解析に失敗しました',
+          },
+        };
+        continue;
+      }
+
+      const uploadFilesJson = JSON.stringify({
+        '0': {
+          filename: fileName,
+          size,
+        },
+      });
+      const formBody = `action=getUploadURL&upload_files=${encodeURIComponent(uploadFilesJson)}`;
+
+      const ticketRes = await fetchWithTimeout(
+        `https://d.kuku.lu/_server.php?csrf_token_check=${encodeURIComponent(csrfToken)}`,
+        {
+          method: 'POST',
+          redirect: 'manual',
+          headers: {
+            'User-Agent': USER_AGENT,
+            Referer: 'https://d.kuku.lu/',
+            Origin: 'https://d.kuku.lu',
+            'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+            ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+          },
+          body: formBody,
+        }
+      );
+
+      if (!ticketRes.ok) {
+        lastErrorResult = {
+          statusCode: 502,
+          payload: {
+            ok: false,
+            error: `d.kuku.lu アップロードURL発行に失敗しました (HTTP ${ticketRes.status})`,
+          },
+        };
+        continue;
+      }
+
+      const ticketJson = (await ticketRes.json()) as {
+        result?: string;
+        servers?: Array<{ url?: string }>;
+        message?: string;
+      };
+      const rawUploadUrl = ticketJson?.servers?.[0]?.url ?? '';
+      if (
+        ticketJson?.result !== 'OK' ||
+        !isAllowedKukuUploadServerUrl(rawUploadUrl)
+      ) {
+        lastErrorResult = {
+          statusCode: 502,
+          payload: {
+            ok: false,
+            error:
+              ticketJson?.message ||
+              'd.kuku.lu から有効なアップロード先URLを取得できませんでした',
+          },
+        };
+        continue;
+      }
+
       return {
-        statusCode: 502,
+        statusCode: 200,
         payload: {
-          ok: false,
-          error: `d.kuku.lu アップロードURL発行に失敗しました (HTTP ${ticketRes.status})`,
+          ok: true,
+          uuid,
+          uploadUrl: rawUploadUrl,
+          fileName,
         },
       };
-    }
-
-    const ticketJson = (await ticketRes.json()) as {
-      result?: string;
-      servers?: Array<{ url?: string }>;
-      message?: string;
-    };
-    const rawUploadUrl = ticketJson?.servers?.[0]?.url ?? '';
-    if (
-      ticketJson?.result !== 'OK' ||
-      !isAllowedKukuUploadServerUrl(rawUploadUrl)
-    ) {
-      return {
+    } catch (err) {
+      lastErrorResult = {
         statusCode: 502,
         payload: {
           ok: false,
           error:
-            ticketJson?.message ||
-            'd.kuku.lu から有効なアップロード先URLを取得できませんでした',
+            err instanceof Error
+              ? `d.kuku.lu 通信エラー: ${err.message}`
+              : 'd.kuku.lu 通信エラーが発生しました',
         },
       };
     }
-
-    return {
-      statusCode: 200,
-      payload: {
-        ok: true,
-        uuid,
-        uploadUrl: rawUploadUrl,
-        fileName,
-      },
-    };
-  } catch (err) {
-    return {
-      statusCode: 502,
-      payload: {
-        ok: false,
-        error:
-          err instanceof Error
-            ? `d.kuku.lu 通信エラー: ${err.message}`
-            : 'd.kuku.lu 通信エラーが発生しました',
-      },
-    };
   }
+
+  return lastErrorResult;
 }
 
 export async function executeKukuResolve(
@@ -425,60 +525,91 @@ export async function executeKukuResolve(
     };
   }
 
-  try {
-    const res = await fetchWithTimeout(rawPageUrl, {
-      method: 'GET',
-      redirect: 'manual',
-      headers: {
-        'User-Agent': USER_AGENT,
-        Accept: 'text/html,application/xhtml+xml',
-      },
-    });
-    if (!res.ok) {
+  let lastErrorResult: KukuHandlerResult = {
+    statusCode: 502,
+    payload: {
+      ok: false,
+      error: 'd.kuku.lu の共有ページ解析に失敗しました',
+    },
+  };
+
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (attempt > 0) {
+      await sleep(attempt === 1 ? 350 : 700);
+    }
+    try {
+      const { res, finalUrl } = await fetchKukuFollowingSafeRedirects(rawPageUrl, {
+        method: 'GET',
+        headers: {
+          'User-Agent': USER_AGENT,
+          Accept: 'text/html,application/xhtml+xml',
+        },
+      });
+
+      if (isAllowedFilenowDirectUrl(finalUrl)) {
+        return {
+          statusCode: 200,
+          payload: {
+            ok: true,
+            pageUrl: rawPageUrl,
+            directUrl: finalUrl,
+            mediaKind: inferMediaKindFromFilenameOrUrl(finalUrl),
+            fileName: '',
+          },
+        };
+      }
+
+      if (!res.ok) {
+        lastErrorResult = {
+          statusCode: 502,
+          payload: {
+            ok: false,
+            error: `d.kuku.lu ページの取得に失敗しました (HTTP ${res.status})`,
+          },
+        };
+        continue;
+      }
+
+      const html = await res.text();
+      const directUrl = extractDownloadDirectUrl(html);
+      if (!directUrl) {
+        lastErrorResult = {
+          statusCode: 502,
+          payload: {
+            ok: false,
+            error:
+              'd.kuku.lu の共有ページから動画・画像の直接再生URLを検出できませんでした（削除済みまたは未対応のページです）',
+          },
+        };
+        continue;
+      }
+
+      const titleMatch = html.match(/<title>([^<]{1,120})<\/title>/i);
+      const pageTitle = titleMatch?.[1]?.trim() ?? '';
+
       return {
-        statusCode: 502,
+        statusCode: 200,
         payload: {
-          ok: false,
-          error: `d.kuku.lu ページの取得に失敗しました (HTTP ${res.status})`,
+          ok: true,
+          pageUrl: rawPageUrl,
+          directUrl,
+          mediaKind: inferMediaKindFromFilenameOrUrl(directUrl),
+          fileName: pageTitle,
         },
       };
-    }
-    const html = await res.text();
-    const directUrl = extractDownloadDirectUrl(html);
-    if (!directUrl) {
-      return {
+    } catch (err) {
+      lastErrorResult = {
         statusCode: 502,
         payload: {
           ok: false,
           error:
-            'd.kuku.lu の共有ページから動画・画像の直接再生URLを検出できませんでした（削除済みまたは未対応のページです）',
+            err instanceof Error
+              ? `d.kuku.lu ページ解析エラー: ${err.message}`
+              : 'd.kuku.lu ページ解析エラーが発生しました',
         },
       };
     }
-
-    const titleMatch = html.match(/<title>([^<]{1,120})<\/title>/i);
-    const pageTitle = titleMatch?.[1]?.trim() ?? '';
-
-    return {
-      statusCode: 200,
-      payload: {
-        ok: true,
-        pageUrl: rawPageUrl,
-        directUrl,
-        mediaKind: inferMediaKindFromFilenameOrUrl(directUrl),
-        fileName: pageTitle,
-      },
-    };
-  } catch (err) {
-    return {
-      statusCode: 502,
-      payload: {
-        ok: false,
-        error:
-          err instanceof Error
-            ? `d.kuku.lu ページ解析エラー: ${err.message}`
-            : 'd.kuku.lu ページ解析エラーが発生しました',
-      },
-    };
   }
+
+  return lastErrorResult;
 }

@@ -9,6 +9,7 @@ import {
   isPrivateOrLocalHostname,
   parseKukuCookies,
   resolveKukuRouteAction,
+  resolveSafeKukuRedirectUrl,
   sanitizeUploadFilename,
   validateUploadSize,
 } from './kukuMediaServer';
@@ -68,7 +69,39 @@ test('extractDownloadDirectUrl safely extracts filenowsv direct media link', () 
     'https://sv45.filenowsv.com/files/f998877/sample_video.mp4'
   );
   assert.equal(
+    extractDownloadDirectUrl(
+      '<video src="https://tdc1-d.filenowsv.com/files/abc123/photo.jpg?dl=1&amp;v=2"></video>'
+    ),
+    'https://tdc1-d.filenowsv.com/files/abc123/photo.jpg?dl=1&v=2'
+  );
+  assert.equal(
     extractDownloadDirectUrl('downloadDirect("https://attacker.tld/files/x.mp4")'),
+    null
+  );
+});
+
+test('resolveSafeKukuRedirectUrl permits only HTTPS d.kuku.lu / filenowsv.com targets', () => {
+  assert.equal(
+    resolveSafeKukuRedirectUrl('https://d.kuku.lu/abc1234', '/xyz9876'),
+    'https://d.kuku.lu/xyz9876'
+  );
+  assert.equal(
+    resolveSafeKukuRedirectUrl(
+      'https://d.kuku.lu/abc1234',
+      'https://sv3.filenowsv.com/files/1/clip.mp4'
+    ),
+    'https://sv3.filenowsv.com/files/1/clip.mp4'
+  );
+  assert.equal(
+    resolveSafeKukuRedirectUrl('https://d.kuku.lu/abc1234', 'http://d.kuku.lu/abc1234'),
+    null
+  );
+  assert.equal(
+    resolveSafeKukuRedirectUrl('https://d.kuku.lu/abc1234', 'https://127.0.0.1/secret'),
+    null
+  );
+  assert.equal(
+    resolveSafeKukuRedirectUrl('https://d.kuku.lu/abc1234', 'https://evil.example/phish'),
     null
   );
 });

@@ -480,7 +480,7 @@ function fnvPairHash(input: string): string {
 
 /**
  * Deterministically converts any Unicode room passphrase (e.g. "秘密の合言葉")
- * into a Firestore-safe document ID matching ^[a-zA-Z0-9_-]+$ (<= 64 chars).
+ * into a DB-safe document ID matching ^[a-zA-Z0-9_-]+$ (<= 64 chars).
  */
 export function deriveRoomDocId(roomName: string): string {
   const normalized = roomName.trim().slice(0, MAX_ROOM_NAME_LENGTH) || DEFAULT_ROOM_NAME;
@@ -3163,7 +3163,8 @@ export function toggleVoomLikeMap(
 
 // --- Owner Server Status Monitoring, Quota Capacity & Classic Text Deletion Console ---
 
-export const SPARK_QUOTA_BYTES = 1024 * 1024 * 1024; // 1.00 GiB (Firestore Spark free tier storage reference)
+export const SUPABASE_QUOTA_BYTES = 500 * 1024 * 1024; // 500 MiB (Supabase Free PostgreSQL database quota reference)
+export const SPARK_QUOTA_BYTES = SUPABASE_QUOTA_BYTES;
 
 export type ServerResourceCategory =
   | 'room'
@@ -3230,17 +3231,17 @@ export function computeServerQuotaSummary(
     0,
     counts.customStickers - (sampledCounts?.customStickers ?? counts.customStickers)
   );
-  // Conservative average estimate per unsampled doc
+  // Conservative average estimate per unsampled row
   const extrapolatedTail = extraUsers * 1200 + extraVoom * 4096 + extraStickers * 24576;
   const estimatedDatabaseBytes = safeSample + extrapolatedTail;
-  const remainingBytes = Math.max(0, SPARK_QUOTA_BYTES - estimatedDatabaseBytes);
+  const remainingBytes = Math.max(0, SUPABASE_QUOTA_BYTES - estimatedDatabaseBytes);
   const remainingPercent = Number(
-    Math.max(0, Math.min(100, (remainingBytes / SPARK_QUOTA_BYTES) * 100)).toFixed(2)
+    Math.max(0, Math.min(100, (remainingBytes / SUPABASE_QUOTA_BYTES) * 100)).toFixed(2)
   );
 
   return {
     estimatedDatabaseBytes,
-    quotaBytes: SPARK_QUOTA_BYTES,
+    quotaBytes: SUPABASE_QUOTA_BYTES,
     remainingBytes,
     remainingPercent,
   };
@@ -3402,7 +3403,7 @@ export function calculateSplitBill(params: {
 
 // --- Application Version & Evolution History ---
 
-export const APP_VERSION = 'V.5.0.0' as const;
+export const APP_VERSION = 'V.5.1.0' as const;
 
 export interface AppChangelogEntry {
   version: string;
@@ -3413,12 +3414,22 @@ export interface AppChangelogEntry {
 
 export const APP_CHANGELOG: ReadonlyArray<AppChangelogEntry> = [
   {
+    version: 'V.5.1.0',
+    title: 'Supabase高速サーバー移行＆最新メッセージ即時同期修正',
+    dateLabel: '大型アップデート 第5.1波',
+    highlights: [
+      'データベースをFirebaseからSupabase (PostgreSQL + Realtime) へ完全移行し、読み書き制限エラーを解消',
+      '通知のみ届いて古いチャットしか出ない不具合を修正（最新順取得＋Realtime＋復帰時自動再取得＋最下部自動スクロール）',
+      '画像・動画・スタンプの d.kuku.lu 自動アップロード＆ダイレクト再生をそのまま継続対応',
+    ],
+  },
+  {
     version: 'V.5.0.0',
     title: 'd.kuku.lu 動画・画像対応＆高速サーバー管理＆便利ツール拡充',
     dateLabel: '大型アップデート 第5波',
     highlights: [
       'd.kuku.lu 連携で画像・動画をダイレクト再生（VOOM横動画・ショート動画・24時間自動消去ストーリー・トーク動画送信）',
-      'サーバー監視計測を大幅高速化し、推定使用量と残りサーバー容量 (1.00 GiB基準) を即座に表示',
+      'サーバー監視計測を大幅高速化し、推定使用量と残りサーバー容量を即座に表示',
       'オーナーコンソールにアカウント完全削除機能とテストユーザー・テスト投稿一括整理を追加',
       '便利ツールスイート（税率対応 割り勘電卓・即席QR生成・あみだチーム分け・イベントカウントダウン・文字数/バイト数チェッカー）を追加',
       '右下にバージョン表記（クリックで更新履歴）を常設',

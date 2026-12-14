@@ -122,7 +122,7 @@ export function VoomTab({
     return () => window.clearInterval(t);
   }, []);
 
-  // Automatically purge 24h expired stories from Firestore when encountered
+  // Automatically purge 24h expired stories from Supabase when encountered
   useEffect(() => {
     if (posts.some((p) => isVoomPostExpired(p, nowMs))) {
       void purgeExpiredVoomStories(posts, nowMs);
@@ -503,8 +503,8 @@ export function VoomTab({
                     );
                   })}
                 </div>
-                <span className="text-[10px] text-slate-400 font-semibold">
-                  d.kuku.lu メディア対応
+                <span className="text-[10px] text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full font-bold">
+                  d.kuku.lu 自動アップロード
                 </span>
               </div>
 
@@ -573,16 +573,16 @@ export function VoomTab({
                 </div>
               )}
 
-              {isPublishing && uploadProgress > 0 && (
-                <div className="space-y-1">
+              {isPublishing && (uploadProgress > 0 || (selectedFile && !useExternalUrl)) && (
+                <div data-testid="voom-upload-progress" className="space-y-1">
                   <div className="flex items-center justify-between text-[10px] font-bold text-[#059642]">
-                    <span>d.kuku.lu へアップロード中...</span>
+                    <span>d.kuku.lu へ自動アップロード中...</span>
                     <span className="tabular-nums">{uploadProgress}%</span>
                   </div>
                   <div className="h-1.5 rounded-full bg-emerald-100 overflow-hidden">
                     <div
                       className="h-full bg-[#06C755] transition-all duration-150"
-                      style={{ width: `${uploadProgress}%` }}
+                      style={{ width: `${Math.max(6, uploadProgress)}%` }}
                     />
                   </div>
                 </div>

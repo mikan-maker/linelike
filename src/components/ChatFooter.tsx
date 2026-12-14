@@ -49,6 +49,7 @@ interface ChatFooterProps {
   replyingTo: ReplyRef | null;
   isStickerOpen: boolean;
   isUploadingImage: boolean;
+  imageUploadProgress?: number;
   isUploadingVideo?: boolean;
   videoUploadProgress?: number;
   isUploadingVoice: boolean;
@@ -90,6 +91,7 @@ export function ChatFooter({
   replyingTo,
   isStickerOpen,
   isUploadingImage,
+  imageUploadProgress = 0,
   isUploadingVideo = false,
   videoUploadProgress = 0,
   isUploadingVoice,
@@ -826,12 +828,12 @@ export function ChatFooter({
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-bold text-slate-700 flex items-center gap-1.5">
               <Film className="w-3.5 h-3.5 text-[#06C755]" aria-hidden="true" />
-              <span>d.kuku.lu の動画URLを直接送信</span>
+              <span>d.kuku.lu URLを貼り付け送信（ファイル選択なら自動アップロード）</span>
             </span>
             <button
               type="button"
               onClick={() => setIsKukuVideoUrlOpen(false)}
-              className="text-xs text-slate-500 hover:text-slate-800 cursor-pointer"
+              className="text-xs text-slate-500 hover:text-slate-800 cursor-pointer shrink-0"
             >
               閉じる
             </button>
@@ -861,17 +863,39 @@ export function ChatFooter({
         </div>
       )}
 
+      {/* Image Auto-Upload Progress Strip */}
+      {isUploadingImage && (
+        <div
+          data-testid="chat-image-upload-progress"
+          className="px-3 py-1.5 bg-emerald-50 border-b border-emerald-200 space-y-1"
+        >
+          <div className="flex items-center justify-between text-[11px] font-bold text-[#059642]">
+            <span>d.kuku.lu へ画像を自動アップロード中...</span>
+            <span className="tabular-nums">{imageUploadProgress}%</span>
+          </div>
+          <div className="h-1.5 rounded-full bg-emerald-200 overflow-hidden">
+            <div
+              className="h-full bg-[#06C755] transition-all duration-150"
+              style={{ width: `${Math.max(8, imageUploadProgress)}%` }}
+            />
+          </div>
+        </div>
+      )}
+
       {/* Video Upload Progress Strip */}
       {isUploadingVideo && (
-        <div className="px-3 py-1.5 bg-emerald-50 border-b border-emerald-200 space-y-1">
+        <div
+          data-testid="chat-video-upload-progress"
+          className="px-3 py-1.5 bg-emerald-50 border-b border-emerald-200 space-y-1"
+        >
           <div className="flex items-center justify-between text-[11px] font-bold text-[#059642]">
-            <span>d.kuku.lu へ動画をアップロード中...</span>
+            <span>d.kuku.lu へ動画を自動アップロード中...</span>
             <span className="tabular-nums">{videoUploadProgress}%</span>
           </div>
           <div className="h-1.5 rounded-full bg-emerald-200 overflow-hidden">
             <div
               className="h-full bg-[#06C755] transition-all duration-150"
-              style={{ width: `${Math.max(4, videoUploadProgress)}%` }}
+              style={{ width: `${Math.max(8, videoUploadProgress)}%` }}
             />
           </div>
         </div>
@@ -959,17 +983,30 @@ export function ChatFooter({
             </button>
 
             {onSendVideo && (
-              <button
-                type="button"
-                onClick={() => {
-                  closeAllSubPanels();
-                  setIsKukuVideoUrlOpen(true);
-                }}
-                className="flex flex-col items-center gap-1 p-2 rounded-2xl bg-white border border-slate-200 hover:border-[#06C755] hover:bg-[#06C755]/5 transition-colors cursor-pointer"
-              >
-                <Link2 className="w-5 h-5 text-indigo-600" aria-hidden="true" />
-                <span className="text-[11px] font-semibold text-slate-700">動画URL</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    closeAllSubPanels();
+                    videoInputRef.current?.click();
+                  }}
+                  className="flex flex-col items-center gap-1 p-2 rounded-2xl bg-white border border-slate-200 hover:border-[#06C755] hover:bg-[#06C755]/5 transition-colors cursor-pointer"
+                >
+                  <Film className="w-5 h-5 text-[#06C755]" aria-hidden="true" />
+                  <span className="text-[11px] font-semibold text-slate-700">動画送信</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    closeAllSubPanels();
+                    setIsKukuVideoUrlOpen(true);
+                  }}
+                  className="flex flex-col items-center gap-1 p-2 rounded-2xl bg-white border border-slate-200 hover:border-[#06C755] hover:bg-[#06C755]/5 transition-colors cursor-pointer"
+                >
+                  <Link2 className="w-5 h-5 text-indigo-600" aria-hidden="true" />
+                  <span className="text-[11px] font-semibold text-slate-700">動画URL</span>
+                </button>
+              </>
             )}
 
             {onOpenUtilitySuite && (
@@ -1105,10 +1142,11 @@ export function ChatFooter({
           <input
             ref={fileInputRef}
             type="file"
-            accept="image/*"
+            accept="image/png,image/jpeg,image/webp,image/gif,image/*"
             onChange={handleFileChange}
             className="hidden"
             aria-hidden="true"
+            data-testid="chat-image-file-input"
           />
           <input
             ref={videoInputRef}
@@ -1130,7 +1168,7 @@ export function ChatFooter({
             }}
             aria-label="便利ツールを開く"
             aria-expanded={isPlusTrayOpen}
-            title="定型文・投票・ノート・タイマー・動画URL・便利ツール"
+            title="定型文・投票・ノート・タイマー・動画送信・便利ツール"
             className={`min-w-[36px] min-h-[40px] rounded-full flex items-center justify-center transition-all cursor-pointer shrink-0 disabled:opacity-40 ${
               isPlusTrayOpen
                 ? 'bg-[#06C755] text-white rotate-45'
@@ -1145,6 +1183,8 @@ export function ChatFooter({
             onClick={() => fileInputRef.current?.click()}
             disabled={isUploadingImage || isComposerLocked || slowModeRemainingSec > 0}
             aria-label="画像を選択して送信"
+            title="画像送信（自動でd.kuku.luにアップロード）"
+            data-testid="chat-image-upload-btn"
             className="min-w-[34px] min-h-[40px] rounded-full flex items-center justify-center text-slate-600 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-40 transition-colors cursor-pointer shrink-0"
           >
             {isUploadingImage ? (

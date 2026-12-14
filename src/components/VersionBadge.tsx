@@ -18,7 +18,7 @@ export function VersionBadge({
   const positionClass = isOnboarding
     ? 'inline-flex bottom-3 right-3'
     : hasActiveRoom
-      ? 'hidden md:inline-flex bottom-[106px] right-3'
+      ? 'hidden'
       : isWideTab
         ? 'inline-flex bottom-[68px] right-3'
         : 'inline-flex bottom-[68px] md:bottom-3 right-3';

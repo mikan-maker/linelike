@@ -1115,7 +1115,7 @@ export function OwnerConsoleModal({
 
           {tab === 'users' && (
             <>
-              {/* Direct u_... Firestore Lookup */}
+              {/* Direct u_... Supabase User Lookup */}
               <form
                 onSubmit={(e) => void handleLookupUser(e)}
                 className="rounded-2xl bg-white border border-amber-200 p-3.5 space-y-2.5 shadow-xs"
@@ -1787,14 +1787,14 @@ export function OwnerConsoleModal({
 
                 {serverSnapshot && (
                   <>
-                    {/* Spark 1.00 GiB Capacity & Remaining Estimate */}
+                    {/* Supabase Free 500 MB Capacity & Remaining Estimate */}
                     <div
                       data-testid="server-quota-card"
                       className="rounded-xl bg-slate-900 text-white p-3 space-y-2"
                     >
                       <div className="flex items-center justify-between gap-2 text-xs flex-wrap">
                         <span className="font-bold text-slate-200">
-                          残りサーバー容量（Spark 1.00 GiB 推定目安）
+                          残りサーバー容量（Supabase Free 500 MB 基準・通信無制限）
                         </span>
                         <span className="px-2 py-0.5 rounded bg-white/10 font-mono text-[10px] text-emerald-300 tabular-nums">
                           高速計測: {serverSnapshot.elapsedMs}ms

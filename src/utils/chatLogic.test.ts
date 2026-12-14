@@ -1405,9 +1405,9 @@ test('Friend requests, Image-Only VOOM, Owner Server Status + Classic Text Dump,
   );
 });
 
-test('V.5.0.0: Video preview, VOOM story expiry, Spark quota, test-account detection, and utilities', () => {
-  assert.equal(APP_VERSION, 'V.5.0.0');
-  assert.ok(APP_CHANGELOG.length >= 5);
+test('V.5.1.0: Video preview, VOOM story expiry, Supabase 500MB quota, test-account detection, and utilities', () => {
+  assert.equal(APP_VERSION, 'V.5.1.0');
+  assert.ok(APP_CHANGELOG.length >= 6);
   assert.equal(APP_CHANGELOG[0].version, APP_VERSION);
 
   assert.equal(getMessagePreviewText({ type: 'video', text: '', stickerId: '' }), '動画を送信しました');
@@ -1426,7 +1426,7 @@ test('V.5.0.0: Video preview, VOOM story expiry, Spark quota, test-account detec
     false
   );
 
-  // Server Spark 1.00 GiB quota calculation
+  // Server Supabase Free 500 MiB quota calculation
   const quota = computeServerQuotaSummary(
     1024 * 1024,
     {

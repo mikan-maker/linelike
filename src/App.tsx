@@ -313,7 +313,7 @@ function ChatAppContent() {
       .catch((err) => console.warn('Global directory fetch warning:', err));
   }, []);
 
-  // Sync user profile to Firestore & subscribe to friends, rooms, and scheduled messages
+  // Sync user profile to Supabase & subscribe to friends, rooms, and scheduled messages
   useEffect(() => {
     const activeUserId = userProfile?.userId;
     if (!activeUserId) return;

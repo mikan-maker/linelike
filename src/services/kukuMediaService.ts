@@ -48,6 +48,30 @@ export function isValidExternalMediaInputUrl(rawUrl: string): boolean {
   return false;
 }
 
+async function fetchJsonWithTransientRetry(
+  url: string,
+  init: RequestInit
+): Promise<Response> {
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (attempt > 0) {
+      await new Promise((r) => setTimeout(r, 400));
+    }
+    try {
+      const res = await fetch(url, init);
+      if (res.status >= 502 && res.status <= 504 && attempt === 0) {
+        continue;
+      }
+      return res;
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError instanceof Error
+    ? lastError
+    : new Error('d.kuku.lu 通信に失敗しました');
+}
+
 export async function resolveKukuSharePageUrl(
   pageUrl: string
 ): Promise<KukuUploadResult> {
@@ -70,7 +94,7 @@ export async function resolveKukuSharePageUrl(
   }
 
   const resolveEndpoint = resolvePushApiUrl('/api/media/kuku-resolve', getApiBase());
-  const res = await fetch(resolveEndpoint, {
+  const res = await fetchJsonWithTransientRetry(resolveEndpoint, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ pageUrl: trimmed }),
@@ -114,7 +138,7 @@ function postFormWithProgress(
 
     xhr.upload.onprogress = (event) => {
       if (event.lengthComputable && onProgress) {
-        const pct = Math.min(90, Math.max(5, Math.round((event.loaded / event.total) * 90)));
+        const pct = Math.min(90, Math.max(8, Math.round((event.loaded / event.total) * 90)));
         onProgress(pct);
       }
     };
@@ -160,10 +184,10 @@ export async function uploadFileToKuku(
     throw new Error(`ファイルサイズは ${maxMb}MB 以下にしてください`);
   }
 
-  options?.onProgress?.(2);
+  options?.onProgress?.(3);
 
   const ticketEndpoint = resolvePushApiUrl('/api/media/kuku-ticket', getApiBase());
-  const ticketRes = await fetch(ticketEndpoint, {
+  const ticketRes = await fetchJsonWithTransientRetry(ticketEndpoint, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -187,15 +211,17 @@ export async function uploadFileToKuku(
     );
   }
 
-  options?.onProgress?.(6);
+  options?.onProgress?.(8);
 
+  const fallbackName = mediaKind === 'video' ? 'clip.mp4' : 'photo.jpg';
+  const safeName = file.name || fallbackName;
   const formData = new FormData();
   formData.append('ajax', '1');
   formData.append('uuid', ticketData.uuid);
   formData.append('country', 'JP');
   formData.append('autolang', 'ja');
-  formData.append('file_1', file, file.name);
-  formData.append('file_1_name', ticketData.fileName || file.name);
+  formData.append('file_1', file, safeName);
+  formData.append('file_1_name', ticketData.fileName || safeName);
   formData.append(
     'file_1_type',
     file.type || (mediaKind === 'video' ? 'video/mp4' : 'image/jpeg')
