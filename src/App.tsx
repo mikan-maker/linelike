@@ -17,6 +17,8 @@ import { QuickSwitcherModal } from './components/QuickSwitcherModal';
 import { SettingsTab } from './components/SettingsTab';
 import { TalkRoomScreen } from './components/TalkRoomScreen';
 import { TalksTab } from './components/TalksTab';
+import { UtilitySuiteModal } from './components/UtilitySuiteModal';
+import { VersionBadge } from './components/VersionBadge';
 import { VoomTab } from './components/VoomTab';
 import { setCustomStickerResolver, setCustomStickersRegistry } from './data/stickers';
 import {
@@ -24,26 +26,27 @@ import {
   addFriendById,
   banUserAccount,
   cancelFriendRequest,
+  countUnreadMessagesOnce,
   createGroupRoom,
   createScheduledMessage,
   declineFriendRequest,
   deleteScheduledMessage,
   ensureRoomExists,
+  fetchAllRegisteredUsers,
   fetchCustomStickerById,
   fetchUserProfileById,
   forwardMessageToRoom,
+  invalidateRegisteredUsersCache,
   saveUserPushSubscription,
   sendFriendRequest,
   sendOwnerAnnouncement,
   sendTextMessage,
   subscribeToAllBans,
-  subscribeToAllRegisteredUsers,
   subscribeToCustomStickers,
   subscribeToFriends,
   subscribeToIncomingFriendRequests,
   subscribeToMyRooms,
   subscribeToOutgoingFriendRequests,
-  subscribeToRoomMessages,
   subscribeToScheduledMessages,
   subscribeToUserBan,
   subscribeToVoomPosts,
@@ -59,7 +62,6 @@ import {
   buildInviteShareUrl,
   computeBanUntilMs,
   computeTotalUnreadCount,
-  countUnreadMessagesInRoom,
   CURRENT_OWNER_EPOCH,
   DEFAULT_OWNER_PREFERENCES,
   DEFAULT_OWNER_TITLE,
@@ -228,6 +230,7 @@ function ChatAppContent() {
   const [isCreatingGroup, setIsCreatingGroup] = useState(false);
   const [isPassphraseModalOpen, setIsPassphraseModalOpen] = useState(false);
   const [showQuickSwitcher, setShowQuickSwitcher] = useState(false);
+  const [isUtilitySuiteOpen, setIsUtilitySuiteOpen] = useState(false);
   const [globalToast, setGlobalToast] = useState<string | null>(null);
 
   const [hasWindowFocus, setHasWindowFocus] = useState<boolean>(() =>
@@ -253,6 +256,10 @@ function ChatAppContent() {
   const dispatchingScheduleIdsRef = useRef<Set<string>>(new Set());
   const prevRoomTimestampsRef = useRef<Map<string, number> | null>(null);
   const roomsSnapshotReadyRef = useRef<boolean>(false);
+  const userProfileRef = useRef<ChatUserProfile | null>(userProfile);
+  userProfileRef.current = userProfile;
+  const lastCloudSyncAtRef = useRef<number>(0);
+  const fetchedUnreadSigRef = useRef<Map<string, string>>(new Map());
 
   useEffect(() => {
     const syncFocus = () => {
@@ -298,35 +305,52 @@ function ChatAppContent() {
     return () => window.clearTimeout(t);
   }, [globalToast]);
 
+  const refreshRegisteredUsers = useCallback((forceRefresh = false) => {
+    void fetchAllRegisteredUsers({ limitCount: 150, forceRefresh })
+      .then((list) => {
+        setAllRegisteredUsers(list);
+      })
+      .catch((err) => console.warn('Global directory fetch warning:', err));
+  }, []);
+
   // Sync user profile to Firestore & subscribe to friends, rooms, and scheduled messages
   useEffect(() => {
-    if (!userProfile) return;
+    const activeUserId = userProfile?.userId;
+    if (!activeUserId) return;
     let active = true;
 
-    const syncProfileAndPush = async () => {
+    const syncProfileAndPush = async (force = false) => {
+      const latestProfile = userProfileRef.current;
+      if (!latestProfile || latestProfile.userId !== activeUserId) return;
+      const now = Date.now();
+      if (!force && now - lastCloudSyncAtRef.current < 3 * 60_000) {
+        return;
+      }
+      lastCloudSyncAtRef.current = now;
       try {
-        await syncUserProfileToCloud(userProfile);
+        await syncUserProfileToCloud(latestProfile);
       } catch (err) {
         console.warn('Profile cloud sync warning:', err);
       }
       if (!active || getNotificationPermissionState() !== 'granted') return;
       const sub = await subscribeDeviceToWebPush().catch(() => null);
       if (sub && active) {
-        await saveUserPushSubscription(userProfile.userId, sub).catch(() => {});
+        await saveUserPushSubscription(activeUserId, sub).catch(() => {});
       }
     };
 
-    void syncProfileAndPush();
+    void syncProfileAndPush(true);
+    void refreshRegisteredUsers(false);
 
     const handleVisibilityResync = () => {
       if (document.visibilityState === 'visible') {
-        void syncProfileAndPush();
+        void syncProfileAndPush(false);
       }
     };
     document.addEventListener('visibilitychange', handleVisibilityResync);
 
     const unsubFriends = subscribeToFriends(
-      userProfile.userId,
+      activeUserId,
       (list) => {
         if (active) setFriends(list);
       },
@@ -334,7 +358,7 @@ function ChatAppContent() {
     );
 
     const unsubRooms = subscribeToMyRooms(
-      userProfile.userId,
+      activeUserId,
       (list) => {
         if (active) {
           roomsSnapshotReadyRef.current = true;
@@ -344,26 +368,19 @@ function ChatAppContent() {
       (err) => console.warn('Rooms sync error:', err)
     );
 
-    const unsubScheduled = subscribeToScheduledMessages(userProfile.userId, (list) => {
+    const unsubScheduled = subscribeToScheduledMessages(activeUserId, (list) => {
       if (active) setScheduledMessages(list);
     });
 
-    const unsubMyBan = subscribeToUserBan(userProfile.userId, (ban) => {
+    const unsubMyBan = subscribeToUserBan(activeUserId, (ban) => {
       if (active) setMyBanRecord(ban);
     });
 
-    const unsubAllUsers = subscribeToAllRegisteredUsers(
-      (list) => {
-        if (active) setAllRegisteredUsers(list);
-      },
-      (err) => console.warn('Global directory sync error:', err)
-    );
-
-    const unsubIncomingReq = subscribeToIncomingFriendRequests(userProfile.userId, (list) => {
+    const unsubIncomingReq = subscribeToIncomingFriendRequests(activeUserId, (list) => {
       if (active) setIncomingRequests(list);
     });
 
-    const unsubOutgoingReq = subscribeToOutgoingFriendRequests(userProfile.userId, (list) => {
+    const unsubOutgoingReq = subscribeToOutgoingFriendRequests(activeUserId, (list) => {
       if (active) setOutgoingRequests(list);
     });
 
@@ -374,20 +391,28 @@ function ChatAppContent() {
       unsubRooms();
       unsubScheduled();
       unsubMyBan();
-      unsubAllUsers();
       unsubIncomingReq();
       unsubOutgoingReq();
     };
-  }, [userProfile]);
+  }, [refreshRegisteredUsers, userProfile?.userId]);
+
+  // Refresh user directory when opening Friends tab, Quick Switcher, or Owner Console (TTL cached 90s)
+  useEffect(() => {
+    if (!userProfile?.userId) return;
+    if (activeTab === 'friends' || showQuickSwitcher || ownerConsoleState.open) {
+      refreshRegisteredUsers(false);
+    }
+  }, [activeTab, ownerConsoleState.open, refreshRegisteredUsers, showQuickSwitcher, userProfile?.userId]);
 
   // Keep local profile VIP flag aligned with vipPrefs on startup or reload
   useEffect(() => {
-    if (!userProfile) return;
-    if (Boolean(userProfile.isVip) !== vipPrefs.isVip) {
-      const normalized = saveUserProfile(userProfile.nickname, {
-        userId: userProfile.userId,
-        statusMessage: userProfile.statusMessage,
-        avatarUrl: userProfile.avatarUrl,
+    const current = userProfileRef.current;
+    if (!current) return;
+    if (Boolean(current.isVip) !== vipPrefs.isVip) {
+      const normalized = saveUserProfile(current.nickname, {
+        userId: current.userId,
+        statusMessage: current.statusMessage,
+        avatarUrl: current.avatarUrl,
         isOwner: ownerPrefs.isOwner,
         isVip: vipPrefs.isVip,
         ownerEpoch: ownerPrefs.isOwner ? CURRENT_OWNER_EPOCH : undefined,
@@ -397,11 +422,11 @@ function ChatAppContent() {
       setUserProfile(normalized);
       void syncUserProfileToCloud(normalized).catch(() => {});
     }
-  }, [ownerPrefs.isOwner, ownerPrefs.ownerStyle, ownerPrefs.ownerTitle, userProfile, vipPrefs.isVip]);
+  }, [ownerPrefs.isOwner, ownerPrefs.ownerStyle, ownerPrefs.ownerTitle, userProfile?.userId, userProfile?.isVip, vipPrefs.isVip]);
 
   // Global Ctrl/Cmd+K keyboard shortcut for Quick Switcher
   useEffect(() => {
-    if (!userProfile) return;
+    if (!userProfile?.userId) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
@@ -410,11 +435,12 @@ function ChatAppContent() {
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [userProfile]);
+  }, [userProfile?.userId]);
 
-  // Subscribe globally to server-stored custom stickers & LINE VOOM (image-only)
+  // Subscribe globally to server-stored custom stickers & LINE VOOM (only after entering app)
   useEffect(() => {
     setCustomStickerResolver(fetchCustomStickerById);
+    if (!userProfile) return;
     const unsubCustomStickers = subscribeToCustomStickers((list) => {
       setCustomStickersRegistry(list);
     });
@@ -425,7 +451,7 @@ function ChatAppContent() {
       unsubCustomStickers();
       unsubVoom();
     };
-  }, []);
+  }, [Boolean(userProfile)]);
 
   // Subscribe to all global BANs when authenticated as Owner
   useEffect(() => {
@@ -441,6 +467,7 @@ function ChatAppContent() {
   useEffect(() => {
     roomsSnapshotReadyRef.current = false;
     prevRoomTimestampsRef.current = null;
+    fetchedUnreadSigRef.current.clear();
     setUnreadCountsByRoom({});
     if (userProfile?.userId) {
       setNotificationInbox(loadNotificationHistory(userProfile.userId));
@@ -451,62 +478,83 @@ function ChatAppContent() {
     }
   }, [userProfile?.userId]);
 
-  // Subscribe to exact unread message counts for rooms with unread activity
-  const unreadRoomKey = useMemo(() => {
-    if (!userProfile) return '';
+  // Incrementally compute exact unread message counts via bounded one-time reads only for rooms whose timestamp/read state changed
+  const unreadSummaryKey = useMemo(() => {
+    if (!userProfile?.userId) return '';
     return rooms
-      .filter(
-        (r) =>
-          !isKeepMemoRoom(r.roomId, userProfile.userId) &&
-          isRoomUnread(r, userProfile.userId, roomReadMap[r.roomId] ?? 0)
-      )
-      .slice(0, 20)
-      .map((r) => `${r.roomId}:${roomReadMap[r.roomId] ?? 0}`)
+      .filter((r) => !isKeepMemoRoom(r.roomId, userProfile.userId))
+      .slice(0, 15)
+      .map((r) => `${r.roomId}:${r.lastMessageAtMs}:${r.lastSenderId}:${roomReadMap[r.roomId] ?? 0}`)
       .join('|');
-  }, [roomReadMap, rooms, userProfile]);
+  }, [roomReadMap, rooms, userProfile?.userId]);
 
   useEffect(() => {
-    if (!userProfile || !unreadRoomKey) {
+    const activeUserId = userProfile?.userId;
+    if (!activeUserId || !unreadSummaryKey) {
       setUnreadCountsByRoom({});
       return;
     }
 
-    const targets = rooms
-      .filter(
-        (r) =>
-          !isKeepMemoRoom(r.roomId, userProfile.userId) &&
-          isRoomUnread(r, userProfile.userId, roomReadMap[r.roomId] ?? 0)
-      )
-      .slice(0, 20);
+    let cancelled = false;
+    const unreadTargets: Array<{ roomId: string; lastReadMs: number; sig: string }> = [];
+    const immediateZeroIds: string[] = [];
 
-    const activeIds = new Set(targets.map((r) => r.roomId));
-    setUnreadCountsByRoom((prev) => {
-      const next: Record<string, number> = {};
-      for (const [k, v] of Object.entries(prev)) {
-        if (activeIds.has(k)) next[k] = v;
+    for (const r of rooms) {
+      if (isKeepMemoRoom(r.roomId, activeUserId)) continue;
+      const lastReadMs = roomReadMap[r.roomId] ?? 0;
+      const isUnreadNow = isRoomUnread(r, activeUserId, lastReadMs);
+      if (!isUnreadNow) {
+        immediateZeroIds.push(r.roomId);
+        fetchedUnreadSigRef.current.delete(r.roomId);
+      } else if (unreadTargets.length < 8) {
+        const sig = `${r.lastMessageAtMs}:${r.lastSenderId}:${lastReadMs}`;
+        if (fetchedUnreadSigRef.current.get(r.roomId) !== sig) {
+          unreadTargets.push({ roomId: r.roomId, lastReadMs, sig });
+        }
       }
-      return next;
-    });
+    }
 
-    const unsubs = targets.map((room) => {
-      const lastReadMs = roomReadMap[room.roomId] ?? 0;
-      return subscribeToRoomMessages(
-        room.roomId,
-        (msgs) => {
-          const count = countUnreadMessagesInRoom(msgs, userProfile.userId, lastReadMs);
-          setUnreadCountsByRoom((prev) => {
-            if (prev[room.roomId] === count) return prev;
-            return { ...prev, [room.roomId]: count };
-          });
-        },
-        () => {}
-      );
+    if (immediateZeroIds.length > 0) {
+      setUnreadCountsByRoom((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const rid of immediateZeroIds) {
+          if (rid in next) {
+            delete next[rid];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }
+
+    if (unreadTargets.length === 0) return;
+
+    void Promise.all(
+      unreadTargets.map(async ({ roomId, lastReadMs, sig }) => {
+        const count = await countUnreadMessagesOnce(roomId, activeUserId, lastReadMs);
+        fetchedUnreadSigRef.current.set(roomId, sig);
+        return { roomId, count };
+      })
+    ).then((results) => {
+      if (cancelled) return;
+      setUnreadCountsByRoom((prev) => {
+        const next = { ...prev };
+        let changed = false;
+        for (const { roomId, count } of results) {
+          if (next[roomId] !== count) {
+            next[roomId] = count;
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
     });
 
     return () => {
-      unsubs.forEach((u) => u());
+      cancelled = true;
     };
-  }, [unreadRoomKey, userProfile?.userId]);
+  }, [unreadSummaryKey, userProfile?.userId]);
 
   // Listen for Service Worker notification click deep-link messages
   useEffect(() => {
@@ -748,7 +796,12 @@ function ChatAppContent() {
 
   const handleOnboardingComplete = async (nickname: string) => {
     const profile = saveUserProfile(nickname);
-    await syncUserProfileToCloud(profile);
+    try {
+      await syncUserProfileToCloud(profile);
+    } catch (err) {
+      console.warn('Onboarding cloud sync deferred:', err);
+      setGlobalToast('ローカル開始しました（クラウド同期は後で再試行されます）');
+    }
     setUserProfile(profile);
   };
 
@@ -766,7 +819,11 @@ function ChatAppContent() {
     setVipPrefs(resetVip);
     setOwnerConsoleState({ open: false, initialTab: 'users', prefillBanTarget: null });
     const profile = saveUserProfile(nickname);
-    await syncUserProfileToCloud(profile);
+    try {
+      await syncUserProfileToCloud(profile);
+    } catch (err) {
+      console.warn('New account cloud sync deferred:', err);
+    }
     setActiveRoom(null);
     setActiveRoomMessages([]);
     setActiveRoomPresence([]);
@@ -1015,7 +1072,11 @@ function ChatAppContent() {
   const handleOpenKeepMemo = async () => {
     if (!userProfile) return;
     const keepRoomId = deriveKeepMemoRoomId(userProfile.userId);
-    await ensureRoomExists(keepRoomId, 'Keepメモ', 'dm', [userProfile.userId]);
+    try {
+      await ensureRoomExists(keepRoomId, 'Keepメモ', 'dm', [userProfile.userId]);
+    } catch (err) {
+      console.warn('KeepMemo cloud ensure deferred:', err);
+    }
     setActiveRoom({
       roomId: keepRoomId,
       name: 'Keepメモ',
@@ -1026,10 +1087,14 @@ function ChatAppContent() {
   const handleOpenAiFriend = async () => {
     if (!userProfile) return;
     const aiRoomId = deriveDmRoomId(userProfile.userId, AI_FRIEND_USER_ID);
-    await ensureRoomExists(aiRoomId, AI_FRIEND_PROFILE.nickname, 'dm', [
-      userProfile.userId,
-      AI_FRIEND_USER_ID,
-    ]);
+    try {
+      await ensureRoomExists(aiRoomId, AI_FRIEND_PROFILE.nickname, 'dm', [
+        userProfile.userId,
+        AI_FRIEND_USER_ID,
+      ]);
+    } catch (err) {
+      console.warn('AI friend cloud ensure deferred:', err);
+    }
     setActiveRoom({
       roomId: aiRoomId,
       name: AI_FRIEND_PROFILE.nickname,
@@ -1220,12 +1285,15 @@ function ChatAppContent() {
 
   if (!userProfile) {
     return (
-      <NicknameModal
-        initialRoomName={initialRoomParam ?? undefined}
-        inviteUserId={pendingInviteId}
-        onComplete={handleOnboardingComplete}
-        onRestoreById={handleRestoreAccount}
-      />
+      <>
+        <NicknameModal
+          initialRoomName={initialRoomParam ?? undefined}
+          inviteUserId={pendingInviteId}
+          onComplete={handleOnboardingComplete}
+          onRestoreById={handleRestoreAccount}
+        />
+        <VersionBadge isOnboarding />
+      </>
     );
   }
 
@@ -1330,6 +1398,7 @@ function ChatAppContent() {
             onOpenBookmarksModal={(tab = 'bookmarks') =>
               setBookmarksModalState({ open: true, tab })
             }
+            onOpenUtilitySuite={() => setIsUtilitySuiteOpen(true)}
           />
         )}
 
@@ -1396,7 +1465,8 @@ function ChatAppContent() {
             viewerIsOwner={viewerIsOwner}
             onToast={setGlobalToast}
             onSharePostToRoom={async (targetRoom, post) => {
-              if (post.imageUrl) {
+              if (post.videoUrl || post.imageUrl) {
+                const isVideo = Boolean(post.videoUrl);
                 await forwardMessageToRoom({
                   targetRoomId: targetRoom.roomId,
                   targetRoomName: targetRoom.name,
@@ -1409,9 +1479,10 @@ function ChatAppContent() {
                     senderId: userProfile.userId,
                     senderName: userProfile.nickname,
                     senderAvatarUrl: userProfile.avatarUrl,
-                    type: 'image',
+                    type: isVideo ? 'video' : 'image',
                     text: '',
-                    imageUrl: post.imageUrl,
+                    imageUrl: isVideo ? '' : post.imageUrl,
+                    videoUrl: isVideo ? post.videoUrl : '',
                     stickerId: '',
                     audioUrl: '',
                     audioDurationSec: 0,
@@ -1425,9 +1496,10 @@ function ChatAppContent() {
                   },
                 });
               }
+              const icon = post.videoUrl ? '🎬' : '📸';
               const captionLine = post.caption
-                ? `📸 【VOOM共有: ${post.authorName}】\n${post.caption}`
-                : `📸 【VOOM共有: ${post.authorName}】の投稿`;
+                ? `${icon} 【VOOM共有: ${post.authorName}】\n${post.caption}`
+                : `${icon} 【VOOM共有: ${post.authorName}】の投稿`;
               await sendTextMessage({
                 roomDocId: targetRoom.roomId,
                 roomName: targetRoom.name,
@@ -1489,6 +1561,7 @@ function ChatAppContent() {
             onRevokeVip={handleRevokeVip}
             onUpdateVipPrefs={handleUpdateVipPrefs}
             onTriggerTestInAppBanner={handleTriggerTestInAppBanner}
+            onOpenUtilitySuite={() => setIsUtilitySuiteOpen(true)}
           />
         )}
 
@@ -1559,6 +1632,7 @@ function ChatAppContent() {
               await deleteScheduledMessage(userProfile.userId, id);
               setGlobalToast('予約送信を取り消しました');
             }}
+            onOpenUtilitySuite={() => setIsUtilitySuiteOpen(true)}
           />
         ) : (
           <div className="h-full w-full flex flex-col items-center justify-center p-8 text-center bg-[#7494C0]">
@@ -1656,6 +1730,10 @@ function ChatAppContent() {
             }))
           }
           onUpdateOwnerPrefs={handleUpdateOwnerPrefs}
+          onUsersChanged={() => {
+            invalidateRegisteredUsersCache();
+            refreshRegisteredUsers(true);
+          }}
           onOpenDirectDm={handleOpenDirectDmByUserId}
           onAddFriend={async (targetId) => {
             const friend = await addFriendById(userProfile, targetId);
@@ -1802,6 +1880,50 @@ function ChatAppContent() {
         onOpenAiFriend={() => void handleOpenAiFriend()}
       />
 
+      <UtilitySuiteModal
+        isOpen={isUtilitySuiteOpen}
+        activeRoomName={activeRoom?.name ?? rooms[0]?.name ?? 'Keepメモ'}
+        roomParticipantNames={activeRoomPresence.map((p) => p.nickname).filter(Boolean)}
+        onClose={() => setIsUtilitySuiteOpen(false)}
+        onSendToChat={async (summaryText) => {
+          const target = activeRoom ?? rooms[0];
+          if (target) {
+            await sendTextMessage({
+              roomDocId: target.roomId,
+              roomName: target.name,
+              senderProfile: userProfile,
+              text: summaryText,
+            });
+            setGlobalToast(`「${target.name}」に送信しました`);
+          } else {
+            const keepId = deriveKeepMemoRoomId(userProfile.userId);
+            await ensureRoomExists(keepId, 'Keepメモ', 'dm', [userProfile.userId]);
+            await sendTextMessage({
+              roomDocId: keepId,
+              roomName: 'Keepメモ',
+              senderProfile: userProfile,
+              text: summaryText,
+            });
+            setGlobalToast('Keepメモに保存しました');
+          }
+        }}
+        onSaveToKeep={async (summaryText) => {
+          const keepId = deriveKeepMemoRoomId(userProfile.userId);
+          await ensureRoomExists(keepId, 'Keepメモ', 'dm', [userProfile.userId]);
+          await sendTextMessage({
+            roomDocId: keepId,
+            roomName: 'Keepメモ',
+            senderProfile: userProfile,
+            text: summaryText,
+          });
+          setGlobalToast('Keepメモに保存しました');
+        }}
+      />
+
+      <VersionBadge
+        hasActiveRoom={Boolean(activeRoom)}
+        isWideTab={isWideWorkspaceTab}
+      />
       <OfflineIndicator />
     </div>
   );

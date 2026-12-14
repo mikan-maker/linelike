@@ -769,6 +769,47 @@ export function MessageBubble({
                     </button>
                   )}
                 </div>
+              ) : message.type === 'video' ? (
+                <div className="flex flex-col items-end gap-1">
+                  <div className="rounded-2xl overflow-hidden shadow-xs border border-black/15 bg-black max-w-[260px]">
+                    {message.videoUrl ? (
+                      <video
+                        src={message.videoUrl}
+                        controls
+                        playsInline
+                        preload="metadata"
+                        className="w-full max-w-[260px] max-h-[280px] block bg-black"
+                      />
+                    ) : (
+                      <div className="w-48 h-32 flex items-center justify-center bg-slate-900 text-slate-400 text-xs">
+                        動画URLを読み込めませんでした
+                      </div>
+                    )}
+                  </div>
+                  {!selectionMode && (
+                    <div className="flex items-center gap-1.5">
+                      {message.videoUrl && (
+                        <a
+                          href={message.videoUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-[11px] font-medium text-white bg-[#4A6284]/75 hover:bg-[#4A6284] rounded-full px-2.5 py-0.5 transition-colors inline-flex items-center gap-1"
+                        >
+                          <ExternalLink className="w-3 h-3" aria-hidden="true" />
+                          <span>保存・開く</span>
+                        </a>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => onSelectMessage(message)}
+                        aria-label="送信した動画の操作メニューを開く"
+                        className="text-[11px] font-medium text-white bg-[#4A6284]/75 hover:bg-[#4A6284] rounded-full px-2.5 py-0.5 transition-colors cursor-pointer"
+                      >
+                        メニュー
+                      </button>
+                    </div>
+                  )}
+                </div>
               ) : (
                 <div
                   onClick={(e) => handleBubbleAreaClick(e.target)}
@@ -797,7 +838,7 @@ export function MessageBubble({
               )}
             </div>
           </div>
-          {message.type === 'sticker' || message.type === 'image' ? renderDisappearingBadge() : null}
+          {message.type === 'sticker' || message.type === 'image' || message.type === 'video' ? renderDisappearingBadge() : null}
           {renderReactionsRow(true)}
         </div>
       </div>
@@ -912,6 +953,47 @@ export function MessageBubble({
                   </button>
                 )}
               </div>
+            ) : message.type === 'video' ? (
+              <div className="flex flex-col items-start gap-1">
+                <div className="rounded-2xl overflow-hidden shadow-xs border border-black/15 bg-black max-w-[260px]">
+                  {message.videoUrl ? (
+                    <video
+                      src={message.videoUrl}
+                      controls
+                      playsInline
+                      preload="metadata"
+                      className="w-full max-w-[260px] max-h-[280px] block bg-black"
+                    />
+                  ) : (
+                    <div className="w-48 h-32 flex items-center justify-center bg-slate-900 text-slate-400 text-xs">
+                      動画URLを読み込めませんでした
+                    </div>
+                  )}
+                </div>
+                {!selectionMode && (
+                  <div className="flex items-center gap-1.5">
+                    {message.videoUrl && (
+                      <a
+                        href={message.videoUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-[11px] font-medium text-white bg-[#4A6284]/75 hover:bg-[#4A6284] rounded-full px-2.5 py-0.5 transition-colors inline-flex items-center gap-1"
+                      >
+                        <ExternalLink className="w-3 h-3" aria-hidden="true" />
+                        <span>保存・開く</span>
+                      </a>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => onSelectMessage(message)}
+                      aria-label={`${message.senderName}の動画の操作メニューを開く`}
+                      className="text-[11px] font-medium text-white bg-[#4A6284]/75 hover:bg-[#4A6284] rounded-full px-2.5 py-0.5 transition-colors cursor-pointer"
+                    >
+                      リプライ・反応
+                    </button>
+                  </div>
+                )}
+              </div>
             ) : (
               <div
                 onClick={(e) => handleBubbleAreaClick(e.target)}
@@ -952,7 +1034,7 @@ export function MessageBubble({
           {!selectionMode && renderHoverQuickActions()}
         </div>
 
-        {message.type === 'sticker' || message.type === 'image' ? renderDisappearingBadge() : null}
+        {message.type === 'sticker' || message.type === 'image' || message.type === 'video' ? renderDisappearingBadge() : null}
         {renderReactionsRow(false)}
       </div>
     </div>

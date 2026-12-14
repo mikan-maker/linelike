@@ -147,7 +147,7 @@ service cloud.firestore {
           'id', 'roomId', 'senderId', 'senderName', 'senderAvatarUrl',
           'senderIsOwner', 'senderIsVip', 'senderOwnerStyle', 'senderOwnerTitle', 'senderOwnerEpoch',
           'type', 'text', 'imageUrl', 'stickerId',
-          'audioUrl', 'audioDurationSec', 'ttlSeconds', 'expireAtMs',
+          'audioUrl', 'audioDurationSec', 'videoUrl', 'ttlSeconds', 'expireAtMs',
           'replyTo', 'reactions', 'readBy', 'editedAtMs', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.id)
@@ -161,19 +161,21 @@ service cloud.firestore {
         && (!('senderOwnerTitle' in data) || (data.senderOwnerTitle is string && data.senderOwnerTitle.size() <= 24))
         && (!('senderOwnerEpoch' in data) || (data.senderOwnerEpoch is number && data.senderOwnerEpoch >= 0 && data.senderOwnerEpoch <= 1000))
         && (!('editedAtMs' in data) || (data.editedAtMs is number && data.editedAtMs >= 0))
-        && data.type in ['text', 'image', 'sticker', 'voice']
+        && data.type in ['text', 'image', 'sticker', 'voice', 'video']
         && data.text is string && data.text.size() <= 2000
         && data.imageUrl is string && data.imageUrl.size() <= 350000
         && data.stickerId is string && data.stickerId.size() <= 64
         && data.audioUrl is string && data.audioUrl.size() <= 350000
-        && data.audioDurationSec is number && data.audioDurationSec >= 0 && data.audioDurationSec <= 600
+        && (!('videoUrl' in data) || (data.videoUrl is string && data.videoUrl.size() <= 2048 && (data.videoUrl.size() == 0 || data.videoUrl.matches('^https://.*'))))
+        && data.audioDurationSec is number && data.audioDurationSec >= 0 && data.audioDurationSec <= 7200
         && data.ttlSeconds is number && data.ttlSeconds >= 0 && data.ttlSeconds <= 86400
         && data.expireAtMs is number && data.expireAtMs >= 0
         && (
-          (data.type == 'text' && data.text.size() >= 1 && data.imageUrl.size() == 0 && data.stickerId.size() == 0 && data.audioUrl.size() == 0) ||
-          (data.type == 'image' && data.imageUrl.size() >= 1 && data.stickerId.size() == 0 && data.audioUrl.size() == 0) ||
-          (data.type == 'sticker' && data.stickerId.size() >= 1 && data.imageUrl.size() == 0 && data.audioUrl.size() == 0) ||
-          (data.type == 'voice' && data.audioUrl.size() >= 1 && data.imageUrl.size() == 0 && data.stickerId.size() == 0)
+          (data.type == 'text' && data.text.size() >= 1 && data.imageUrl.size() == 0 && data.stickerId.size() == 0 && data.audioUrl.size() == 0 && (!('videoUrl' in data) || data.videoUrl.size() == 0)) ||
+          (data.type == 'image' && data.imageUrl.size() >= 1 && data.stickerId.size() == 0 && data.audioUrl.size() == 0 && (!('videoUrl' in data) || data.videoUrl.size() == 0)) ||
+          (data.type == 'sticker' && data.stickerId.size() >= 1 && data.imageUrl.size() == 0 && data.audioUrl.size() == 0 && (!('videoUrl' in data) || data.videoUrl.size() == 0)) ||
+          (data.type == 'voice' && data.audioUrl.size() >= 1 && data.imageUrl.size() == 0 && data.stickerId.size() == 0 && (!('videoUrl' in data) || data.videoUrl.size() == 0)) ||
+          (data.type == 'video' && 'videoUrl' in data && data.videoUrl is string && data.videoUrl.size() >= 10 && data.videoUrl.matches('^https://.*') && data.imageUrl.size() == 0 && data.stickerId.size() == 0 && data.audioUrl.size() == 0)
         )
         && isValidReplyTo(data.replyTo)
         && data.reactions is map && data.reactions.size() <= 30
@@ -375,12 +377,12 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'postId', 'scope', 'kind', 'authorId', 'authorName', 'authorAvatarUrl',
           'authorIsOwner', 'authorIsVip', 'authorOwnerStyle', 'authorOwnerTitle', 'authorOwnerEpoch',
-          'caption', 'imageUrl', 'likes', 'commentCount', 'expiresAtMs', 'createdAtMs',
+          'caption', 'imageUrl', 'mediaType', 'videoUrl', 'mediaDurationSec', 'likes', 'commentCount', 'expiresAtMs', 'createdAtMs',
           'createdAt', 'updatedAt'
         ])
         && isValidId(data.postId)
         && data.scope == 'global'
-        && data.kind in ['story', 'post']
+        && data.kind in ['story', 'post', 'landscape', 'short']
         && isValidId(data.authorId)
         && data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 40
         && data.authorAvatarUrl is string && data.authorAvatarUrl.size() <= 180000
@@ -392,9 +394,13 @@ service cloud.firestore {
         && data.caption is string && data.caption.size() <= 500
         && data.imageUrl is string && data.imageUrl.size() <= 350000
         && (data.imageUrl.size() == 0 || data.imageUrl.matches('^(https://|data:image/).*'))
+        && (!('mediaType' in data) || data.mediaType in ['none', 'image', 'video'])
+        && (!('videoUrl' in data) || (data.videoUrl is string && data.videoUrl.size() <= 2048 && (data.videoUrl.size() == 0 || data.videoUrl.matches('^https://.*'))))
+        && (!('mediaDurationSec' in data) || (data.mediaDurationSec is number && data.mediaDurationSec >= 0 && data.mediaDurationSec <= 7200))
         && (
-          (data.kind == 'story' && data.imageUrl.size() >= 1) ||
-          (data.kind == 'post' && (data.imageUrl.size() >= 1 || data.caption.size() >= 1))
+          (data.kind == 'story' && (data.imageUrl.size() >= 1 || ('videoUrl' in data && data.videoUrl is string && data.videoUrl.size() >= 10 && data.videoUrl.matches('^https://.*')))) ||
+          (data.kind == 'post' && (data.imageUrl.size() >= 1 || data.caption.size() >= 1 || ('videoUrl' in data && data.videoUrl is string && data.videoUrl.size() >= 10 && data.videoUrl.matches('^https://.*')))) ||
+          ((data.kind == 'landscape' || data.kind == 'short') && ('videoUrl' in data && data.videoUrl is string && data.videoUrl.size() >= 10 && data.videoUrl.matches('^https://.*')))
         )
         && data.likes is map && data.likes.size() <= 100
         && data.commentCount is number && data.commentCount >= 0 && data.commentCount <= 10000
@@ -594,6 +600,7 @@ service cloud.firestore {
           && incoming().imageUrl == existing().imageUrl
           && incoming().stickerId == existing().stickerId
           && incoming().audioUrl == existing().audioUrl
+          && ((!('videoUrl' in existing()) && !('videoUrl' in incoming())) || (('videoUrl' in existing()) && ('videoUrl' in incoming()) && incoming().videoUrl == existing().videoUrl))
           && incoming().audioDurationSec == existing().audioDurationSec
           && incoming().ttlSeconds == existing().ttlSeconds
           && incoming().replyTo == existing().replyTo
@@ -889,6 +896,9 @@ service cloud.firestore {
         && incoming().kind == existing().kind
         && incoming().authorId == existing().authorId
         && incoming().imageUrl == existing().imageUrl
+        && ((!('mediaType' in existing()) && !('mediaType' in incoming())) || (('mediaType' in existing()) && ('mediaType' in incoming()) && incoming().mediaType == existing().mediaType))
+        && ((!('videoUrl' in existing()) && !('videoUrl' in incoming())) || (('videoUrl' in existing()) && ('videoUrl' in incoming()) && incoming().videoUrl == existing().videoUrl))
+        && ((!('mediaDurationSec' in existing()) && !('mediaDurationSec' in incoming())) || (('mediaDurationSec' in existing()) && ('mediaDurationSec' in incoming()) && incoming().mediaDurationSec == existing().mediaDurationSec))
         && incoming().caption == existing().caption
         && incoming().expiresAtMs == existing().expiresAtMs
         && incoming().createdAtMs == existing().createdAtMs

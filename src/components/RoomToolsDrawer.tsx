@@ -10,6 +10,7 @@ import {
   Dices,
   Download,
   ExternalLink,
+  Film,
   FolderOpen,
   Globe,
   Image as ImageIcon,
@@ -98,6 +99,7 @@ interface RoomToolsDrawerProps {
   onDownloadTranscript: () => void;
   onPreviewImage: (message: ChatMessage) => void;
   onJumpToMessage: (messageId: string) => void;
+  onOpenUtilitySuite?: () => void;
   onRenameGroup?: (newName: string) => Promise<void>;
   onAddGroupMembers?: (newMemberIds: string[]) => Promise<void>;
 }
@@ -131,6 +133,7 @@ export function RoomToolsDrawer({
   onDownloadTranscript,
   onPreviewImage,
   onJumpToMessage,
+  onOpenUtilitySuite,
   onRenameGroup,
   onAddGroupMembers,
 }: RoomToolsDrawerProps) {
@@ -214,10 +217,15 @@ export function RoomToolsDrawer({
   );
 
   // Album Filter
-  const [albumSection, setAlbumSection] = useState<'images' | 'stickers' | 'voice' | 'links'>('images');
+  const [albumSection, setAlbumSection] = useState<'images' | 'videos' | 'stickers' | 'voice' | 'links'>('images');
 
   const imageMessages = useMemo(
     () => messages.filter((m) => m.type === 'image' && m.imageUrl).slice().reverse(),
+    [messages]
+  );
+
+  const videoMessages = useMemo(
+    () => messages.filter((m) => m.type === 'video' && m.videoUrl).slice().reverse(),
     [messages]
   );
 
@@ -870,6 +878,18 @@ export function RoomToolsDrawer({
                 </button>
                 <button
                   type="button"
+                  onClick={() => setAlbumSection('videos')}
+                  className={`min-h-[32px] px-3 rounded-full text-xs font-semibold flex items-center gap-1 shrink-0 cursor-pointer ${
+                    albumSection === 'videos'
+                      ? 'bg-slate-900 text-white'
+                      : 'bg-white border border-slate-200 text-slate-600'
+                  }`}
+                >
+                  <Film className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>動画 ({videoMessages.length})</span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => setAlbumSection('stickers')}
                   className={`min-h-[32px] px-3 rounded-full text-xs font-semibold flex items-center gap-1 shrink-0 cursor-pointer ${
                     albumSection === 'stickers'
@@ -931,6 +951,45 @@ export function RoomToolsDrawer({
                           className="w-full h-full object-cover"
                         />
                       </button>
+                    ))}
+                  </div>
+                ))}
+
+              {albumSection === 'videos' &&
+                (videoMessages.length === 0 ? (
+                  <div className="bg-white border border-slate-200 rounded-2xl p-6 text-center text-xs text-slate-500">
+                    まだ送信された動画はありません
+                  </div>
+                ) : (
+                  <div className="space-y-2.5">
+                    {videoMessages.map((msg) => (
+                      <div
+                        key={msg.id}
+                        className="bg-white border border-slate-200 rounded-2xl p-2.5 space-y-2"
+                      >
+                        <video
+                          src={msg.videoUrl}
+                          controls
+                          playsInline
+                          preload="metadata"
+                          className="w-full max-h-48 rounded-xl bg-black"
+                        />
+                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                          <span className="font-bold text-slate-800 truncate">
+                            {msg.senderName} ・ {formatMessageTime(msg.createdAtMs)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onJumpToMessage(msg.id);
+                              onClose();
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-[#06C755]/12 text-[#059642] font-semibold cursor-pointer shrink-0"
+                          >
+                            表示へ移動
+                          </button>
+                        </div>
+                      </div>
                     ))}
                   </div>
                 ))}
@@ -1383,9 +1442,23 @@ export function RoomToolsDrawer({
                   </div>
                 </div>
                 <p className="text-[11px] text-slate-500 tabular-nums">
-                  テキスト {roomStats.textCount} · 画像 {roomStats.imageCount} · スタンプ{' '}
-                  {roomStats.stickerCount} · ボイス {roomStats.voiceCount}
+                  テキスト {roomStats.textCount} · 画像 {roomStats.imageCount} · 動画{' '}
+                  {roomStats.videoCount} · スタンプ {roomStats.stickerCount} · ボイス{' '}
+                  {roomStats.voiceCount}
                 </p>
+                {onOpenUtilitySuite && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenUtilitySuite();
+                    }}
+                    className="w-full min-h-[36px] rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <Calculator className="w-3.5 h-3.5 text-[#8DE055]" aria-hidden="true" />
+                    <span>便利ツールスイート（QR・チーム分け・予定・文字数）</span>
+                  </button>
+                )}
                 {roomStats.topSpeakers.length > 0 && (
                   <div className="space-y-1.5 pt-1 border-t border-slate-100">
                     <p className="text-[10px] font-bold text-slate-500">発言ランキング Top5</p>

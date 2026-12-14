@@ -28,6 +28,8 @@ import {
 import {
   AI_FRIEND_USER_ID,
   computeServerLoadLevel,
+  computeServerQuotaSummary,
+  countUnreadMessagesInRoom,
   CURRENT_OWNER_EPOCH,
   DEFAULT_OWNER_STYLE,
   DEFAULT_OWNER_TITLE,
@@ -39,9 +41,12 @@ import {
   getMessagePreviewText,
   isEffectiveOwner,
   isKeepMemoRoom,
+  isLikelyTestUserName,
+  isLikelyTestVoomCaption,
   isUserBanActive,
   isValidEntityId,
   isValidOwnerStyle,
+  isVoomPostExpired,
   MAX_MESSAGE_TEXT_LENGTH,
   MAX_READ_BY_COUNT,
   MAX_VOOM_CAPTION_LENGTH,
@@ -73,8 +78,17 @@ import {
   type ServerStatusSummary,
   type UserBanRecord,
   type VoomComment,
+  type VoomMediaType,
   type VoomPost,
+  type VoomPostKind,
 } from '../utils/chatLogic';
+import {
+  MAX_KUKU_IMAGE_BYTES,
+  MAX_KUKU_STORY_VIDEO_BYTES,
+  MAX_KUKU_VIDEO_BYTES,
+  resolveKukuSharePageUrl,
+  uploadFileToKuku,
+} from './kukuMediaService';
 import {
   sendPushToSubscriptions,
   type StoredPushSubscriptionPayload,
@@ -136,31 +150,47 @@ function parseUserProfileDoc(id: string, data: Record<string, unknown>): ChatUse
   };
 }
 
+const syncedUserProfileIds = new Set<string>();
+
 export async function syncUserProfileToCloud(profile: ChatUserProfile): Promise<void> {
   const path = `users/${profile.userId}`;
   const userRef = doc(db, 'users', profile.userId);
   const ownerFields = buildOwnerProfileFields(profile);
+  const sharedFields = {
+    nickname: sanitizeNickname(profile.nickname) || 'ゲスト',
+    statusMessage: sanitizeStatusMessage(profile.statusMessage),
+    avatarUrl: profile.avatarUrl.slice(0, 180000),
+    ...ownerFields,
+    updatedAt: serverTimestamp(),
+  };
   try {
+    if (syncedUserProfileIds.has(profile.userId)) {
+      try {
+        await updateDoc(userRef, sharedFields);
+        return;
+      } catch (fastErr) {
+        const code =
+          typeof fastErr === 'object' && fastErr !== null && 'code' in fastErr
+            ? String((fastErr as { code?: unknown }).code)
+            : '';
+        if (code !== 'not-found' && code !== 'permission-denied') {
+          throw fastErr;
+        }
+        syncedUserProfileIds.delete(profile.userId);
+      }
+    }
+
     const snap = await getDoc(userRef);
     if (!snap.exists()) {
       await setDoc(userRef, {
         userId: profile.userId,
-        nickname: sanitizeNickname(profile.nickname) || 'ゲスト',
-        statusMessage: sanitizeStatusMessage(profile.statusMessage),
-        avatarUrl: profile.avatarUrl.slice(0, 180000),
-        ...ownerFields,
+        ...sharedFields,
         createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
       });
     } else {
-      await updateDoc(userRef, {
-        nickname: sanitizeNickname(profile.nickname) || 'ゲスト',
-        statusMessage: sanitizeStatusMessage(profile.statusMessage),
-        avatarUrl: profile.avatarUrl.slice(0, 180000),
-        ...ownerFields,
-        updatedAt: serverTimestamp(),
-      });
+      await updateDoc(userRef, sharedFields);
     }
+    syncedUserProfileIds.add(profile.userId);
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -178,16 +208,58 @@ export async function fetchUserProfileById(userId: string): Promise<ChatUserProf
   }
 }
 
+let cachedRegisteredUsers: { list: ChatUserProfile[]; fetchedAtMs: number } | null = null;
+let inFlightUsersFetch: Promise<ChatUserProfile[]> | null = null;
+
+export async function fetchAllRegisteredUsers(params?: {
+  limitCount?: number;
+  forceRefresh?: boolean;
+}): Promise<ChatUserProfile[]> {
+  const limitCount = Math.max(10, Math.min(200, params?.limitCount ?? 150));
+  const now = Date.now();
+  if (
+    !params?.forceRefresh &&
+    cachedRegisteredUsers &&
+    now - cachedRegisteredUsers.fetchedAtMs < 90_000
+  ) {
+    return cachedRegisteredUsers.list;
+  }
+  if (inFlightUsersFetch) {
+    return inFlightUsersFetch;
+  }
+
+  inFlightUsersFetch = (async () => {
+    const q = query(
+      collection(db, 'users'),
+      where('userId', '>=', ''),
+      limit(limitCount)
+    );
+    const snapshot = await getDocs(q);
+    const list = snapshot.docs.map((d) => parseUserProfileDoc(d.id, d.data()));
+    list.sort((a, b) => (b.updatedAtMs ?? 0) - (a.updatedAtMs ?? 0));
+    cachedRegisteredUsers = { list, fetchedAtMs: Date.now() };
+    return list;
+  })().finally(() => {
+    inFlightUsersFetch = null;
+  });
+
+  return inFlightUsersFetch;
+}
+
+export function invalidateRegisteredUsersCache(): void {
+  cachedRegisteredUsers = null;
+}
+
 export function subscribeToAllRegisteredUsers(
   onUsers: (users: ChatUserProfile[]) => void,
   onError?: (err: Error) => void,
-  limitCount: number = 250
+  limitCount: number = 150
 ): Unsubscribe {
   const path = 'users';
   const q = query(
     collection(db, 'users'),
     where('userId', '>=', ''),
-    limit(Math.max(10, Math.min(300, limitCount)))
+    limit(Math.max(10, Math.min(200, limitCount)))
   );
 
   return onSnapshot(
@@ -352,7 +424,7 @@ export function subscribeToFriends(
   const q = query(
     collection(db, 'users', userId, 'friends'),
     where('ownerId', '==', userId),
-    limit(100)
+    limit(80)
   );
 
   return onSnapshot(
@@ -474,7 +546,7 @@ export function subscribeToMyRooms(
   const q = query(
     collection(db, 'users', userId, 'rooms'),
     where('ownerId', '==', userId),
-    limit(50)
+    limit(35)
   );
 
   return onSnapshot(
@@ -582,6 +654,7 @@ export async function createGroupRoom(
 }
 
 const inFlightEnsureRoom = new Map<string, Promise<void>>();
+const ensuredRoomSignatureCache = new Map<string, { sig: string; atMs: number }>();
 
 export function ensureRoomExists(
   roomDocId: string,
@@ -589,6 +662,12 @@ export function ensureRoomExists(
   type: 'passphrase' | 'dm' | 'group' = 'passphrase',
   memberIds: string[] = []
 ): Promise<void> {
+  const sig = `${type}:${memberIds.slice().sort().join(',')}`;
+  const cached = ensuredRoomSignatureCache.get(roomDocId);
+  if (cached && cached.sig === sig && Date.now() - cached.atMs < 5 * 60_000) {
+    return Promise.resolve();
+  }
+
   const existingPromise = inFlightEnsureRoom.get(roomDocId);
   if (existingPromise) {
     return existingPromise;
@@ -654,6 +733,7 @@ export function ensureRoomExists(
           )
         );
       }
+      ensuredRoomSignatureCache.set(roomDocId, { sig, atMs: Date.now() });
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, path);
     }
@@ -699,7 +779,7 @@ export function subscribeToRoomMessages(
   const q = query(
     collection(db, 'rooms', roomDocId, 'messages'),
     where('roomId', '==', roomDocId),
-    limit(250)
+    limit(120)
   );
 
   return onSnapshot(
@@ -729,7 +809,10 @@ export function subscribeToRoomMessages(
         }
 
         const msgType: ChatMessage['type'] =
-          data.type === 'image' || data.type === 'sticker' || data.type === 'voice'
+          data.type === 'image' ||
+          data.type === 'video' ||
+          data.type === 'sticker' ||
+          data.type === 'voice'
             ? data.type
             : 'text';
 
@@ -754,6 +837,7 @@ export function subscribeToRoomMessages(
           type: msgType,
           text: typeof data.text === 'string' ? data.text : '',
           imageUrl: typeof data.imageUrl === 'string' ? data.imageUrl : '',
+          videoUrl: typeof data.videoUrl === 'string' ? data.videoUrl : '',
           stickerId: typeof data.stickerId === 'string' ? data.stickerId : '',
           audioUrl: typeof data.audioUrl === 'string' ? data.audioUrl : '',
           audioDurationSec:
@@ -793,6 +877,34 @@ export function subscribeToRoomMessages(
       }
     }
   );
+}
+
+export async function countUnreadMessagesOnce(
+  roomDocId: string,
+  myUserId: string,
+  lastReadMs: number
+): Promise<number> {
+  try {
+    const q = query(
+      collection(db, 'rooms', roomDocId, 'messages'),
+      where('roomId', '==', roomDocId),
+      limit(40)
+    );
+    const snap = await getDocs(q);
+    const lightweightMsgs = snap.docs.map((d) => {
+      const data = d.data();
+      return {
+        senderId: typeof data.senderId === 'string' ? data.senderId : 'unknown',
+        createdAtMs: toMillis(data.createdAt),
+        readBy: Array.isArray(data.readBy)
+          ? data.readBy.filter((v): v is string => typeof v === 'string')
+          : [],
+      };
+    });
+    return countUnreadMessagesInRoom(lightweightMsgs, myUserId, lastReadMs);
+  } catch {
+    return 1;
+  }
 }
 
 async function updateRoomLastMessage(
@@ -1143,13 +1255,33 @@ export async function compressAvatarImage(file: File): Promise<string> {
 }
 
 let storageUnavailableForSession = !isCustomFirebaseConfig;
+let kukuUnavailableForSession = false;
 
 async function uploadImageToStorageOrFallback(
   file: File,
   roomDocId: string,
   messageId: string
 ): Promise<string> {
-  const { blob } = await compressImage(file, 1080, 0.82);
+  const { blob } = await compressImage(file, 1280, 0.85);
+
+  if (!kukuUnavailableForSession) {
+    try {
+      const kukuFile = new File([blob], `${messageId}.jpg`, { type: 'image/jpeg' });
+      const res = await uploadFileToKuku(kukuFile, {
+        expectedKind: 'image',
+        maxBytes: MAX_KUKU_IMAGE_BYTES,
+      });
+      if (res.directUrl && res.directUrl.length <= 2048) {
+        return res.directUrl;
+      }
+    } catch {
+      // Fall back cleanly if d.kuku.lu is unavailable in offline/restricted environments
+      kukuUnavailableForSession = true;
+      window.setTimeout(() => {
+        kukuUnavailableForSession = false;
+      }, 60_000);
+    }
+  }
 
   if (!storageUnavailableForSession) {
     try {
@@ -1280,6 +1412,7 @@ export async function sendImageMessage(params: {
       type: 'image',
       text: '',
       imageUrl,
+      videoUrl: '',
       stickerId: '',
       audioUrl: '',
       audioDurationSec: 0,
@@ -1299,6 +1432,96 @@ export async function sendImageMessage(params: {
         myUserId: senderProfile.userId,
         senderName: sanitizeNickname(senderProfile.nickname) || '新着メッセージ',
         body: '画像を送信しました',
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function sendVideoMessage(params: {
+  roomDocId: string;
+  roomName: string;
+  senderProfile: ChatUserProfile;
+  file?: File | null;
+  externalMediaUrl?: string;
+  onProgress?: (pct: number) => void;
+  replyTo?: ReplyRef | null;
+  ttlSeconds?: number;
+}): Promise<void> {
+  const {
+    roomDocId,
+    roomName,
+    senderProfile,
+    file,
+    externalMediaUrl,
+    onProgress,
+    replyTo = null,
+    ttlSeconds = 0,
+  } = params;
+
+  await assertUserCanSendInRoom(
+    senderProfile.userId,
+    roomDocId,
+    isEffectiveOwner(senderProfile.isOwner, senderProfile.ownerEpoch)
+  );
+
+  let resolvedVideoUrl = '';
+  if (externalMediaUrl?.trim()) {
+    const resolved = await resolveKukuSharePageUrl(externalMediaUrl);
+    resolvedVideoUrl = resolved.directUrl;
+  } else if (file) {
+    const uploaded = await uploadFileToKuku(file, {
+      expectedKind: 'video',
+      maxBytes: MAX_KUKU_VIDEO_BYTES,
+      onProgress,
+    });
+    resolvedVideoUrl = uploaded.directUrl;
+  } else {
+    throw new Error('動画ファイルまたは d.kuku.lu リンクを指定してください');
+  }
+
+  await ensureRoomExists(
+    roomDocId,
+    roomName,
+    'passphrase',
+    senderProfile.userId !== AI_FRIEND_USER_ID ? [senderProfile.userId] : []
+  );
+
+  const messageId = generateRandomId('m');
+  const path = `rooms/${roomDocId}/messages/${messageId}`;
+
+  try {
+    await setDoc(doc(db, 'rooms', roomDocId, 'messages', messageId), {
+      id: messageId,
+      roomId: roomDocId,
+      senderId: senderProfile.userId,
+      senderName: sanitizeNickname(senderProfile.nickname) || 'ゲスト',
+      senderAvatarUrl: senderProfile.avatarUrl.slice(0, 180000),
+      ...buildOwnerSenderFields(senderProfile),
+      type: 'video',
+      text: '',
+      imageUrl: '',
+      videoUrl: resolvedVideoUrl.slice(0, 2048),
+      stickerId: '',
+      audioUrl: '',
+      audioDurationSec: 0,
+      ttlSeconds: clampTtl(ttlSeconds),
+      expireAtMs: 0,
+      replyTo,
+      reactions: {},
+      readBy: [],
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await updateRoomLastMessage(roomDocId, '動画を送信しました', senderProfile.userId);
+    if (senderProfile.userId !== AI_FRIEND_USER_ID) {
+      void dispatchWebPushForRoomMessage({
+        roomDocId,
+        roomName,
+        myUserId: senderProfile.userId,
+        senderName: sanitizeNickname(senderProfile.nickname) || '新着メッセージ',
+        body: '動画を送信しました',
       });
     }
   } catch (error) {
@@ -2000,6 +2223,8 @@ export async function forwardMessageToRoom(params: {
       type: sourceMessage.type,
       text: cleanText,
       imageUrl: sourceMessage.type === 'image' ? sourceMessage.imageUrl.slice(0, 350000) : '',
+      videoUrl:
+        sourceMessage.type === 'video' ? (sourceMessage.videoUrl || '').slice(0, 2048) : '',
       stickerId: sourceMessage.type === 'sticker' ? sourceMessage.stickerId.slice(0, 64) : '',
       audioUrl: sourceMessage.type === 'voice' ? sourceMessage.audioUrl.slice(0, 350000) : '',
       audioDurationSec:
@@ -2678,7 +2903,7 @@ export function subscribeToCustomStickers(
   const q = query(
     collection(db, 'customStickers'),
     where('scope', '==', 'global'),
-    limit(120)
+    limit(60)
   );
   return onSnapshot(
     q,
@@ -2974,12 +3199,32 @@ export function subscribeToOutgoingFriendRequests(
 
 async function uploadVoomImageToStorageOrFallback(
   file: File,
-  postId: string
+  postId: string,
+  onProgress?: (pct: number) => void
 ): Promise<string> {
   if (file.type && !file.type.startsWith('image/')) {
-    throw new Error('VOOMには画像ファイルのみ投稿できます（動画は非対応です）');
+    throw new Error('画像ファイルを選択してください');
   }
-  const { blob } = await compressImage(file, 1080, 0.82);
+  const { blob } = await compressImage(file, 1280, 0.85);
+
+  if (!kukuUnavailableForSession) {
+    try {
+      const kukuFile = new File([blob], `${postId}.jpg`, { type: 'image/jpeg' });
+      const res = await uploadFileToKuku(kukuFile, {
+        expectedKind: 'image',
+        maxBytes: MAX_KUKU_IMAGE_BYTES,
+        onProgress,
+      });
+      if (res.directUrl && res.directUrl.length <= 2048) {
+        return res.directUrl;
+      }
+    } catch {
+      kukuUnavailableForSession = true;
+      window.setTimeout(() => {
+        kukuUnavailableForSession = false;
+      }, 60_000);
+    }
+  }
 
   if (!storageUnavailableForSession) {
     try {
@@ -3018,26 +3263,83 @@ async function uploadVoomImageToStorageOrFallback(
 
 export async function createVoomPost(params: {
   authorProfile: ChatUserProfile;
-  kind: 'story' | 'post';
+  kind: VoomPostKind;
   caption: string;
   file?: File | null;
+  externalMediaUrl?: string;
+  mediaDurationSec?: number;
+  onProgress?: (pct: number) => void;
 }): Promise<VoomPost> {
-  const { authorProfile, kind, caption, file } = params;
+  const {
+    authorProfile,
+    kind,
+    caption,
+    file,
+    externalMediaUrl,
+    mediaDurationSec = 0,
+    onProgress,
+  } = params;
   const cleanCaption = caption.trim().slice(0, MAX_VOOM_CAPTION_LENGTH);
 
-  if (kind === 'story' && !file) {
-    throw new Error('ストーリーには画像を選択してください');
+  const isVideoFile =
+    Boolean(file) &&
+    (Boolean(file?.type?.startsWith('video/')) ||
+      /\.(mp4|m4v|mov|webm|ogv|3gp|mkv)$/i.test(file?.name || ''));
+
+  if ((kind === 'landscape' || kind === 'short') && !file && !externalMediaUrl?.trim()) {
+    throw new Error('動画ファイルまたは d.kuku.lu のURLを指定してください');
   }
-  if (kind === 'post' && !file && !cleanCaption) {
-    throw new Error('テキストまたは画像を入力してください');
+  if (kind === 'story' && !file && !externalMediaUrl?.trim()) {
+    throw new Error('ストーリーには写真または短い動画を選択してください');
+  }
+  if (kind === 'post' && !file && !externalMediaUrl?.trim() && !cleanCaption) {
+    throw new Error('テキストまたは写真・動画を入力してください');
   }
 
   const postId = generateRandomId(kind === 'story' ? 'story' : 'voom');
-  const imageUrl = file ? await uploadVoomImageToStorageOrFallback(file, postId) : '';
+  let imageUrl = '';
+  let videoUrl = '';
+  let mediaType: VoomMediaType = 'none';
+
+  if (externalMediaUrl?.trim()) {
+    const resolved = await resolveKukuSharePageUrl(externalMediaUrl);
+    if (resolved.mediaKind === 'image') {
+      if (kind === 'landscape' || kind === 'short') {
+        throw new Error('動画枠には動画の d.kuku.lu リンクを指定してください');
+      }
+      imageUrl = resolved.directUrl.slice(0, 350000);
+      mediaType = 'image';
+    } else {
+      videoUrl = resolved.directUrl.slice(0, 2048);
+      mediaType = 'video';
+    }
+  } else if (file) {
+    if (isVideoFile || kind === 'landscape' || kind === 'short') {
+      if (!isVideoFile && (kind === 'landscape' || kind === 'short')) {
+        throw new Error('動画ファイル（mp4 / mov / webm等）を選択してください');
+      }
+      if (kind === 'story' && mediaDurationSec > 120) {
+        throw new Error('ストーリー動画は2分（120秒）以内にしてください');
+      }
+      const maxBytes = kind === 'story' ? MAX_KUKU_STORY_VIDEO_BYTES : MAX_KUKU_VIDEO_BYTES;
+      const uploaded = await uploadFileToKuku(file, {
+        expectedKind: 'video',
+        maxBytes,
+        onProgress,
+      });
+      videoUrl = uploaded.directUrl.slice(0, 2048);
+      mediaType = 'video';
+    } else {
+      imageUrl = await uploadVoomImageToStorageOrFallback(file, postId, onProgress);
+      mediaType = 'image';
+    }
+  }
+
   const nowMs = Date.now();
   const expiresAtMs = kind === 'story' ? nowMs + VOOM_STORY_TTL_MS : 0;
   const authorName = sanitizeNickname(authorProfile.nickname) || 'ゲスト';
   const effectiveOwner = isEffectiveOwner(authorProfile.isOwner, authorProfile.ownerEpoch);
+  const clampedDuration = Math.max(0, Math.min(36000, Math.round(mediaDurationSec || 0)));
 
   const path = `voomPosts/${postId}`;
   try {
@@ -3045,6 +3347,7 @@ export async function createVoomPost(params: {
       postId,
       scope: 'global',
       kind,
+      mediaType,
       authorId: authorProfile.userId,
       authorName,
       authorAvatarUrl: authorProfile.avatarUrl.slice(0, 180000),
@@ -3059,6 +3362,8 @@ export async function createVoomPost(params: {
       authorOwnerEpoch: CURRENT_OWNER_EPOCH,
       caption: cleanCaption,
       imageUrl,
+      videoUrl,
+      mediaDurationSec: clampedDuration,
       likes: {},
       commentCount: 0,
       expiresAtMs,
@@ -3073,6 +3378,7 @@ export async function createVoomPost(params: {
   return {
     postId,
     kind,
+    mediaType,
     authorId: authorProfile.userId,
     authorName,
     authorAvatarUrl: authorProfile.avatarUrl.slice(0, 180000),
@@ -3087,6 +3393,8 @@ export async function createVoomPost(params: {
     authorOwnerEpoch: effectiveOwner ? CURRENT_OWNER_EPOCH : undefined,
     caption: cleanCaption,
     imageUrl,
+    videoUrl,
+    mediaDurationSec: clampedDuration,
     likes: {},
     commentCount: 0,
     expiresAtMs,
@@ -3104,9 +3412,26 @@ function parseVoomPostDoc(id: string, data: Record<string, unknown>): VoomPost {
     }
   }
   const effectiveOwner = isEffectiveOwner(data.authorIsOwner, data.authorOwnerEpoch);
+  const rawKind = data.kind;
+  const kind: VoomPostKind =
+    rawKind === 'story' ||
+    rawKind === 'landscape' ||
+    rawKind === 'short'
+      ? rawKind
+      : 'post';
+  const videoUrl = typeof data.videoUrl === 'string' ? data.videoUrl : '';
+  const imageUrl = typeof data.imageUrl === 'string' ? data.imageUrl : '';
+  const mediaType: VoomMediaType =
+    data.mediaType === 'video' || Boolean(videoUrl)
+      ? 'video'
+      : data.mediaType === 'image' || Boolean(imageUrl)
+        ? 'image'
+        : 'none';
+
   return {
     postId: typeof data.postId === 'string' ? data.postId : id,
-    kind: data.kind === 'story' ? 'story' : 'post',
+    kind,
+    mediaType,
     authorId: typeof data.authorId === 'string' ? data.authorId : '',
     authorName: typeof data.authorName === 'string' ? data.authorName : 'ゲスト',
     authorAvatarUrl: typeof data.authorAvatarUrl === 'string' ? data.authorAvatarUrl : '',
@@ -3121,7 +3446,12 @@ function parseVoomPostDoc(id: string, data: Record<string, unknown>): VoomPost {
         : DEFAULT_OWNER_TITLE,
     authorOwnerEpoch: effectiveOwner ? CURRENT_OWNER_EPOCH : undefined,
     caption: typeof data.caption === 'string' ? data.caption : '',
-    imageUrl: typeof data.imageUrl === 'string' ? data.imageUrl : '',
+    imageUrl,
+    videoUrl,
+    mediaDurationSec:
+      typeof data.mediaDurationSec === 'number' && Number.isFinite(data.mediaDurationSec)
+        ? data.mediaDurationSec
+        : 0,
     likes,
     commentCount:
       typeof data.commentCount === 'number' && Number.isFinite(data.commentCount)
@@ -3143,7 +3473,7 @@ export function subscribeToVoomPosts(onPosts: (posts: VoomPost[]) => void): Unsu
   const q = query(
     collection(db, 'voomPosts'),
     where('scope', '==', 'global'),
-    limit(120)
+    limit(50)
   );
   return onSnapshot(
     q,
@@ -3157,6 +3487,32 @@ export function subscribeToVoomPosts(onPosts: (posts: VoomPost[]) => void): Unsu
       console.warn('VOOM posts sync warning:', err);
     }
   );
+}
+
+const purgedStoryIdsInSession = new Set<string>();
+
+export async function purgeExpiredVoomStories(
+  posts: ReadonlyArray<VoomPost>,
+  nowMs: number = Date.now()
+): Promise<number> {
+  const expired = posts.filter(
+    (p) => isVoomPostExpired(p, nowMs) && !purgedStoryIdsInSession.has(p.postId)
+  );
+  if (expired.length === 0) return 0;
+
+  let deleted = 0;
+  await Promise.all(
+    expired.slice(0, 10).map(async (story) => {
+      purgedStoryIdsInSession.add(story.postId);
+      try {
+        await deleteDoc(doc(db, 'voomPosts', story.postId));
+        deleted += 1;
+      } catch {
+        purgedStoryIdsInSession.delete(story.postId);
+      }
+    })
+  );
+  return deleted;
 }
 
 export async function toggleVoomPostLike(
@@ -3283,15 +3639,38 @@ export function subscribeToVoomComments(
 }
 
 // ============================================================================
-// Owner Server Status Monitoring & Resource Deletion
+// Owner Server Status Monitoring, Fast Quota Auditing & Account Deletion
 // ============================================================================
 
-function estimateJsonBytes(obj: unknown): number {
-  try {
-    return new Blob([JSON.stringify(obj)]).size;
-  } catch {
-    return JSON.stringify(obj).length * 2;
+function fastEstimateDocBytes(value: unknown, depth = 0): number {
+  if (value === null || value === undefined) return 4;
+  const t = typeof value;
+  if (t === 'string') return (value as string).length + 4;
+  if (t === 'number') return 8;
+  if (t === 'boolean') return 4;
+  if (depth >= 4) return 32;
+  if (Array.isArray(value)) {
+    let total = 8;
+    const maxLen = Math.min(value.length, 40);
+    for (let i = 0; i < maxLen; i++) {
+      total += fastEstimateDocBytes(value[i], depth + 1);
+    }
+    if (value.length > maxLen) {
+      total += (value.length - maxLen) * 24;
+    }
+    return total;
   }
+  if (t === 'object') {
+    let total = 16;
+    const entries = Object.entries(value as Record<string, unknown>);
+    const maxEntries = Math.min(entries.length, 45);
+    for (let i = 0; i < maxEntries; i++) {
+      const [k, v] = entries[i];
+      total += k.length + 4 + fastEstimateDocBytes(v, depth + 1);
+    }
+    return total;
+  }
+  return 16;
 }
 
 export async function fetchOwnerServerSnapshot(params: {
@@ -3299,20 +3678,25 @@ export async function fetchOwnerServerSnapshot(params: {
   activeRoomId?: string | null;
   knownUsers?: ReadonlyArray<ChatUserProfile>;
 }): Promise<ServerStatusSummary> {
+  const startedAtMs =
+    typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now();
   const { knownRooms, activeRoomId, knownUsers = [] } = params;
-  const usersQ = query(collection(db, 'users'), where('userId', '>=', ''), limit(150));
-  const voomQ = query(collection(db, 'voomPosts'), where('scope', '==', 'global'), limit(100));
+
+  const usersQ = query(collection(db, 'users'), where('userId', '>=', ''), limit(100));
+  const voomQ = query(collection(db, 'voomPosts'), where('scope', '==', 'global'), limit(60));
   const stickerQ = query(
     collection(db, 'customStickers'),
     where('scope', '==', 'global'),
-    limit(100)
+    limit(50)
   );
   const reqQ = query(
     collection(db, 'friendRequests'),
     where('scope', '==', 'global'),
-    limit(100)
+    limit(50)
   );
-  const banQ = query(collection(db, 'bans'), where('scope', '==', 'global'), limit(100));
+  const banQ = query(collection(db, 'bans'), where('scope', '==', 'global'), limit(50));
 
   const safeCount = async (qRef: ReturnType<typeof query>): Promise<number> => {
     try {
@@ -3322,6 +3706,13 @@ export async function fetchOwnerServerSnapshot(params: {
       return 0;
     }
   };
+
+  // Discover target rooms immediately from knownRooms + activeRoomId to skip N+1 waterfalls
+  const roomIdsSet = new Set<string>(knownRooms.map((r) => r.roomId));
+  if (activeRoomId) roomIdsSet.add(activeRoomId);
+
+  const fallbackSampleUsers =
+    roomIdsSet.size < 4 ? knownUsers.slice(0, 3).map((u) => u.userId) : [];
 
   const [
     usersCount,
@@ -3334,6 +3725,7 @@ export async function fetchOwnerServerSnapshot(params: {
     stickersSnap,
     reqSnap,
     banSnap,
+    ...extraRoomSnaps
   ] = await Promise.all([
     safeCount(query(collection(db, 'users'), where('userId', '>=', ''))),
     safeCount(query(collection(db, 'voomPosts'), where('scope', '==', 'global'))),
@@ -3345,55 +3737,26 @@ export async function fetchOwnerServerSnapshot(params: {
     getDocs(stickerQ).catch(() => null),
     getDocs(reqQ).catch(() => null),
     getDocs(banQ).catch(() => null),
+    ...fallbackSampleUsers.map((uid) =>
+      getDocs(
+        query(collection(db, 'users', uid, 'rooms'), where('ownerId', '==', uid), limit(12))
+      ).catch(() => null)
+    ),
   ]);
 
-  const items: ServerResourceItem[] = [];
-  let totalBytes = 0;
-
-  // Users
-  const userIdsSet = new Set<string>(knownUsers.map((u) => u.userId));
-  usersSnap?.docs.forEach((d) => {
-    const data = d.data();
-    const uid = typeof data.userId === 'string' ? data.userId : d.id;
-    userIdsSet.add(uid);
-    const bytes = estimateJsonBytes(data);
-    totalBytes += bytes;
-    items.push({
-      id: uid,
-      category: 'user',
-      collectionPath: 'users',
-      title: typeof data.nickname === 'string' ? data.nickname : uid,
-      subtitle: typeof data.statusMessage === 'string' && data.statusMessage ? data.statusMessage : uid,
-      sizeBytes: bytes,
-      createdAtMs: toMillis(data.updatedAt),
-      imageUrl: typeof data.avatarUrl === 'string' ? data.avatarUrl : undefined,
+  extraRoomSnaps.forEach((snap) => {
+    snap?.docs.forEach((rd) => {
+      const rid = typeof rd.data().roomId === 'string' ? rd.data().roomId : rd.id;
+      if (rid) roomIdsSet.add(rid);
     });
   });
 
-  // Discover room IDs safely from knownRooms, activeRoomId, and sampled users' /rooms index
-  const roomIdsSet = new Set<string>(knownRooms.map((r) => r.roomId));
-  if (activeRoomId) roomIdsSet.add(activeRoomId);
-
-  const sampledUserIdsForRooms = Array.from(userIdsSet).slice(0, 12);
-  await Promise.all(
-    sampledUserIdsForRooms.map(async (uid) => {
-      try {
-        const userRoomsSnap = await getDocs(
-          query(collection(db, 'users', uid, 'rooms'), where('ownerId', '==', uid), limit(25))
-        );
-        userRoomsSnap.docs.forEach((rd) => {
-          const rid = typeof rd.data().roomId === 'string' ? rd.data().roomId : rd.id;
-          if (rid) roomIdsSet.add(rid);
-        });
-      } catch {
-        // Non-fatal
-      }
-    })
-  );
-
-  const roomIds = Array.from(roomIdsSet).slice(0, 20);
+  const roomIds = Array.from(roomIdsSet).slice(0, 8);
   let totalSampledMessagesCount = 0;
+  const items: ServerResourceItem[] = [];
+  let totalBytes = 0;
 
+  // Room messages & counts in one parallel pass
   await Promise.all(
     roomIds.map(async (rid) => {
       try {
@@ -3404,7 +3767,7 @@ export async function fetchOwnerServerSnapshot(params: {
             query(
               collection(db, 'rooms', rid, 'messages'),
               where('roomId', '==', rid),
-              limit(25)
+              limit(15)
             )
           ).catch(() => null),
         ]);
@@ -3416,7 +3779,7 @@ export async function fetchOwnerServerSnapshot(params: {
           rid;
 
         if (roomData) {
-          const rBytes = estimateJsonBytes(roomData);
+          const rBytes = fastEstimateDocBytes(roomData);
           totalBytes += rBytes;
           items.push({
             id: rid,
@@ -3435,18 +3798,20 @@ export async function fetchOwnerServerSnapshot(params: {
         totalSampledMessagesCount += msgCount;
         msgSnap?.docs.forEach((md) => {
           const mdata = md.data();
-          const mBytes = estimateJsonBytes(mdata);
+          const mBytes = fastEstimateDocBytes(mdata);
           totalBytes += mBytes;
           const mType = typeof mdata.type === 'string' ? mdata.type : 'text';
           const senderName = typeof mdata.senderName === 'string' ? mdata.senderName : '不明';
           const preview =
             mType === 'image'
               ? '[画像メッセージ]'
-              : mType === 'voice'
-                ? `[ボイス ${Number(mdata.audioDurationSec ?? 0)}秒]`
-                : mType === 'sticker'
-                  ? `[スタンプ: ${String(mdata.stickerId ?? '')}]`
-                  : String(mdata.text ?? '').slice(0, 60);
+              : mType === 'video'
+                ? '[動画メッセージ]'
+                : mType === 'voice'
+                  ? `[ボイス ${Number(mdata.audioDurationSec ?? 0)}秒]`
+                  : mType === 'sticker'
+                    ? `[スタンプ: ${String(mdata.stickerId ?? '')}]`
+                    : String(mdata.text ?? '').slice(0, 60);
           items.push({
             id: md.id,
             secondaryId: rid,
@@ -3465,17 +3830,45 @@ export async function fetchOwnerServerSnapshot(params: {
     })
   );
 
+  // Users
+  usersSnap?.docs.forEach((d) => {
+    const data = d.data();
+    const uid = typeof data.userId === 'string' ? data.userId : d.id;
+    const bytes = fastEstimateDocBytes(data);
+    totalBytes += bytes;
+    items.push({
+      id: uid,
+      category: 'user',
+      collectionPath: 'users',
+      title: typeof data.nickname === 'string' ? data.nickname : uid,
+      subtitle: typeof data.statusMessage === 'string' && data.statusMessage ? data.statusMessage : uid,
+      sizeBytes: bytes,
+      createdAtMs: toMillis(data.updatedAt),
+      imageUrl: typeof data.avatarUrl === 'string' ? data.avatarUrl : undefined,
+    });
+  });
+
   // VOOM posts
   voomSnap?.docs.forEach((d) => {
     const data = d.data();
-    const bytes = estimateJsonBytes(data);
+    const bytes = fastEstimateDocBytes(data);
     totalBytes += bytes;
+    const kindLabel =
+      data.kind === 'story'
+        ? '[ストーリー]'
+        : data.kind === 'landscape'
+          ? '[横動画]'
+          : data.kind === 'short'
+            ? '[ショート]'
+            : '[VOOM投稿]';
     items.push({
       id: d.id,
       category: 'voom',
       collectionPath: 'voomPosts',
-      title: `${data.kind === 'story' ? '[ストーリー]' : '[VOOM投稿]'} ${String(data.authorName ?? '')}`,
-      subtitle: String(data.caption ?? '').slice(0, 60) || '(画像のみ)',
+      title: `${kindLabel} ${String(data.authorName ?? '')}`,
+      subtitle:
+        String(data.caption ?? '').slice(0, 60) ||
+        (data.videoUrl ? '(動画投稿)' : '(画像のみ)'),
       sizeBytes: bytes,
       createdAtMs:
         typeof data.createdAtMs === 'number' ? data.createdAtMs : toMillis(data.createdAt),
@@ -3486,7 +3879,7 @@ export async function fetchOwnerServerSnapshot(params: {
   // Custom stickers
   stickersSnap?.docs.forEach((d) => {
     const data = d.data();
-    const bytes = estimateJsonBytes(data);
+    const bytes = fastEstimateDocBytes(data);
     totalBytes += bytes;
     items.push({
       id: d.id,
@@ -3504,7 +3897,7 @@ export async function fetchOwnerServerSnapshot(params: {
   // Friend requests
   reqSnap?.docs.forEach((d) => {
     const data = d.data();
-    const bytes = estimateJsonBytes(data);
+    const bytes = fastEstimateDocBytes(data);
     totalBytes += bytes;
     items.push({
       id: d.id,
@@ -3521,7 +3914,7 @@ export async function fetchOwnerServerSnapshot(params: {
   // BANs
   banSnap?.docs.forEach((d) => {
     const data = d.data();
-    const bytes = estimateJsonBytes(data);
+    const bytes = fastEstimateDocBytes(data);
     totalBytes += bytes;
     items.push({
       id: d.id,
@@ -3546,10 +3939,26 @@ export async function fetchOwnerServerSnapshot(params: {
     sampledMessages: totalSampledMessagesCount,
   };
 
+  const quotaSummary = computeServerQuotaSummary(totalBytes, counts, {
+    users: usersSnap?.docs.length ?? 0,
+    voomPosts: voomSnap?.docs.length ?? 0,
+    customStickers: stickersSnap?.docs.length ?? 0,
+  });
+
+  const endedAtMs =
+    typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now();
+
   return {
     sampledAtMs: Date.now(),
+    elapsedMs: Math.max(1, Math.round(endedAtMs - startedAtMs)),
     counts,
     estimatedTotalBytes: totalBytes,
+    estimatedDatabaseBytes: quotaSummary.estimatedDatabaseBytes,
+    quotaBytes: quotaSummary.quotaBytes,
+    remainingBytes: quotaSummary.remainingBytes,
+    remainingPercent: quotaSummary.remainingPercent,
     loadLevel: computeServerLoadLevel(counts, totalBytes),
     items,
   };
@@ -3589,4 +3998,188 @@ export async function deleteUserProfileDoc(userId: string): Promise<void> {
     handleFirestoreError(error, OperationType.DELETE, `users/${cleanId}`);
   }
 }
+
+export async function deleteUserAccountCompletely(userId: string): Promise<void> {
+  const cleanId = userId.trim();
+  if (!isValidEntityId(cleanId)) {
+    throw new Error('削除対象のユーザーIDが不正です');
+  }
+
+  try {
+    const [
+      friendsSnap,
+      roomsSnap,
+      scheduledSnap,
+      pushSnap,
+      voomSnap,
+      reqOutSnap,
+      reqInSnap,
+    ] = await Promise.all([
+      getDocs(query(collection(db, 'users', cleanId, 'friends'), limit(120))).catch(() => null),
+      getDocs(query(collection(db, 'users', cleanId, 'rooms'), limit(120))).catch(() => null),
+      getDocs(query(collection(db, 'users', cleanId, 'scheduled'), limit(120))).catch(() => null),
+      getDocs(query(collection(db, 'users', cleanId, 'pushSubscriptions'), limit(60))).catch(
+        () => null
+      ),
+      getDocs(
+        query(collection(db, 'voomPosts'), where('authorId', '==', cleanId), limit(60))
+      ).catch(() => null),
+      getDocs(
+        query(collection(db, 'friendRequests'), where('fromUserId', '==', cleanId), limit(60))
+      ).catch(() => null),
+      getDocs(
+        query(collection(db, 'friendRequests'), where('toUserId', '==', cleanId), limit(60))
+      ).catch(() => null),
+    ]);
+
+    const deleteTasks: Array<Promise<unknown>> = [];
+    friendsSnap?.docs.forEach((d) => deleteTasks.push(deleteDoc(d.ref).catch(() => {})));
+    roomsSnap?.docs.forEach((d) => {
+      deleteTasks.push(deleteDoc(d.ref).catch(() => {}));
+      const rid = typeof d.data().roomId === 'string' ? d.data().roomId : d.id;
+      if (rid) {
+        deleteTasks.push(deleteDoc(doc(db, 'rooms', rid, 'presence', cleanId)).catch(() => {}));
+      }
+    });
+    scheduledSnap?.docs.forEach((d) => deleteTasks.push(deleteDoc(d.ref).catch(() => {})));
+    pushSnap?.docs.forEach((d) => deleteTasks.push(deleteDoc(d.ref).catch(() => {})));
+    voomSnap?.docs.forEach((d) => deleteTasks.push(deleteDoc(d.ref).catch(() => {})));
+    reqOutSnap?.docs.forEach((d) => deleteTasks.push(deleteDoc(d.ref).catch(() => {})));
+    reqInSnap?.docs.forEach((d) => deleteTasks.push(deleteDoc(d.ref).catch(() => {})));
+
+    deleteTasks.push(deleteDoc(doc(db, 'bans', cleanId)).catch(() => {}));
+
+    await Promise.all(deleteTasks);
+    await deleteDoc(doc(db, 'users', cleanId));
+    syncedUserProfileIds.delete(cleanId);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `users/${cleanId}`);
+  }
+}
+
+export async function purgeTestUsersAndVoomPosts(): Promise<{
+  deletedUsers: number;
+  deletedPosts: number;
+}> {
+  const [usersSnap, voomSnap] = await Promise.all([
+    getDocs(query(collection(db, 'users'), where('userId', '>=', ''), limit(150))).catch(
+      () => null
+    ),
+    getDocs(query(collection(db, 'voomPosts'), where('scope', '==', 'global'), limit(120))).catch(
+      () => null
+    ),
+  ]);
+
+  const targetUserIds: string[] = [];
+  usersSnap?.docs.forEach((d) => {
+    const data = d.data();
+    const uid = typeof data.userId === 'string' ? data.userId : d.id;
+    const nickname = typeof data.nickname === 'string' ? data.nickname : '';
+    if (uid && isLikelyTestUserName(nickname)) {
+      targetUserIds.push(uid);
+    }
+  });
+
+  const targetPostRefs =
+    voomSnap?.docs.filter((d) => {
+      const data = d.data();
+      const authorName = typeof data.authorName === 'string' ? data.authorName : '';
+      const caption = typeof data.caption === 'string' ? data.caption : '';
+      const authorId = typeof data.authorId === 'string' ? data.authorId : '';
+      return (
+        isLikelyTestUserName(authorName) ||
+        isLikelyTestVoomCaption(caption) ||
+        targetUserIds.includes(authorId)
+      );
+    }) ?? [];
+
+  let deletedUsers = 0;
+  let deletedPosts = 0;
+
+  await Promise.all([
+    ...targetUserIds.map(async (uid) => {
+      try {
+        await deleteUserAccountCompletely(uid);
+        deletedUsers += 1;
+      } catch {
+        // Non-fatal
+      }
+    }),
+    ...targetPostRefs.map(async (docSnap) => {
+      try {
+        await deleteDoc(docSnap.ref);
+        deletedPosts += 1;
+      } catch {
+        // Non-fatal
+      }
+    }),
+  ]);
+
+  cachedRegisteredUsers = null;
+  return { deletedUsers, deletedPosts };
+}
+
+export async function deleteUsersCompletelyBatch(
+  userIds: ReadonlyArray<string>
+): Promise<{ deletedCount: number; failedCount: number }> {
+  const uniqueIds = Array.from(
+    new Set(userIds.map((id) => id.trim()).filter((id) => isValidEntityId(id)))
+  );
+  let deletedCount = 0;
+  let failedCount = 0;
+  await Promise.all(
+    uniqueIds.map(async (uid) => {
+      try {
+        await deleteUserAccountCompletely(uid);
+        deletedCount += 1;
+      } catch {
+        failedCount += 1;
+      }
+    })
+  );
+  cachedRegisteredUsers = null;
+  return { deletedCount, failedCount };
+}
+
+export async function deleteServerItemsBatch(params: {
+  items: ReadonlyArray<ServerResourceItem>;
+  currentOwnerId: string;
+}): Promise<{ deletedCount: number; failedCount: number }> {
+  let deletedCount = 0;
+  let failedCount = 0;
+  await Promise.all(
+    params.items.map(async (item) => {
+      try {
+        if (item.category === 'user' && item.id === params.currentOwnerId) {
+          failedCount += 1;
+          return;
+        }
+        if (item.category === 'message') {
+          const roomId = item.secondaryId || item.collectionPath.split('/')[1] || '';
+          if (roomId) {
+            await unsendMessage(roomId, item.id);
+          }
+        } else if (item.category === 'room') {
+          await deleteServerRoomWithMessages(item.id);
+        } else if (item.category === 'voom') {
+          await deleteVoomPost(item.id, item.imageUrl);
+        } else if (item.category === 'sticker') {
+          await deleteCustomSticker(item.id);
+        } else if (item.category === 'request') {
+          await cancelFriendRequest(item.id);
+        } else if (item.category === 'ban') {
+          await unbanUserAccount(item.id);
+        } else if (item.category === 'user') {
+          await deleteUserAccountCompletely(item.id);
+        }
+        deletedCount += 1;
+      } catch {
+        failedCount += 1;
+      }
+    })
+  );
+  cachedRegisteredUsers = null;
+  return { deletedCount, failedCount };
+}
+
 

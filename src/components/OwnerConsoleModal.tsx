@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
   Ban,
   Check,
+  CheckSquare,
   Clock,
   Copy,
   Crown,
@@ -22,6 +23,7 @@ import {
   ShieldCheck,
   ShieldOff,
   Sparkles,
+  Square,
   Trash2,
   Unlock,
   UserCheck,
@@ -61,12 +63,15 @@ import {
 import {
   cancelFriendRequest,
   deleteCustomSticker,
+  deleteServerItemsBatch,
   deleteServerRoomWithMessages,
-  deleteUserProfileDoc,
+  deleteUserAccountCompletely,
+  deleteUsersCompletelyBatch,
   deleteVoomPost,
   fetchMultipleUserProfiles,
   fetchOwnerServerSnapshot,
   fetchUserProfileById,
+  purgeTestUsersAndVoomPosts,
   unbanUserAccount,
   unsendMessage,
 } from '../services/chatService';
@@ -113,6 +118,7 @@ interface OwnerConsoleModalProps {
     isLocked?: boolean;
     slowModeSec?: number;
   }) => Promise<void>;
+  onUsersChanged?: () => void;
 }
 
 export function OwnerConsoleModal({
@@ -139,6 +145,7 @@ export function OwnerConsoleModal({
   onBanUser,
   onUnbanUser,
   onUpdateRoomModeration,
+  onUsersChanged,
 }: OwnerConsoleModalProps) {
   const [tab, setTab] = useState<OwnerConsoleTab>(initialTab);
   const [searchQuery, setSearchQuery] = useState('');
@@ -175,6 +182,20 @@ export function OwnerConsoleModal({
   const [serverSearch, setServerSearch] = useState('');
   const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
   const [deletingItemKey, setDeletingItemKey] = useState<string | null>(null);
+  const [confirmDeleteUserId, setConfirmDeleteUserId] = useState<string | null>(null);
+  const [deletingUserId, setDeletingUserId] = useState<string | null>(null);
+  const [isPurgingTests, setIsPurgingTests] = useState(false);
+
+  // Multi-select batch deletion state (Users & Server Monitor)
+  const [multiSelectUsers, setMultiSelectUsers] = useState(false);
+  const [selectedUserIds, setSelectedUserIds] = useState<string[]>([]);
+  const [confirmBatchDeleteUsers, setConfirmBatchDeleteUsers] = useState(false);
+  const [isBatchDeletingUsers, setIsBatchDeletingUsers] = useState(false);
+
+  const [multiSelectServer, setMultiSelectServer] = useState(false);
+  const [selectedServerKeys, setSelectedServerKeys] = useState<string[]>([]);
+  const [confirmBatchDeleteServer, setConfirmBatchDeleteServer] = useState(false);
+  const [isBatchDeletingServer, setIsBatchDeletingServer] = useState(false);
 
   useEffect(() => {
     setTitleDraft(ownerPrefs.ownerTitle || DEFAULT_OWNER_TITLE);
@@ -241,6 +262,8 @@ export function OwnerConsoleModal({
   // Automatically resolve user profiles for any memberIds / readBy / presence / ban IDs
   useEffect(() => {
     if (!isOpen) return;
+    const knownUserIds = new Set(allUsers.map((u) => u.userId));
+    knownUserIds.add(profile.userId);
     const candidateIds = new Set<string>();
     rooms.forEach((r) => {
       r.memberIds.forEach((id) => candidateIds.add(id));
@@ -254,7 +277,9 @@ export function OwnerConsoleModal({
     });
     allBans.forEach((b) => candidateIds.add(b.userId));
     friends.forEach((f) => candidateIds.add(f.friendId));
-    const unresolved = Array.from(candidateIds).filter((id) => !fetchedProfiles[id]);
+    const unresolved = Array.from(candidateIds).filter(
+      (id) => !fetchedProfiles[id] && !knownUserIds.has(id)
+    );
     if (unresolved.length === 0) return;
 
     let active = true;
@@ -270,9 +295,11 @@ export function OwnerConsoleModal({
     activeRoomPresence,
     activeRoomSummary?.memberIds,
     allBans,
+    allUsers,
     fetchedProfiles,
     friends,
     isOpen,
+    profile.userId,
     rooms,
   ]);
 
@@ -575,10 +602,13 @@ export function OwnerConsoleModal({
           setConsoleToast('現在ログイン中のオーナー自身のプロフィールは削除できません');
           return;
         }
-        await deleteUserProfileDoc(item.id);
+        await deleteUserAccountCompletely(item.id);
       }
       setConfirmDeleteKey(null);
       setConsoleToast(`サーバーから削除しました (${item.category}: ${item.id})`);
+      if (item.category === 'user') {
+        onUsersChanged?.();
+      }
       await refreshServerSnapshot();
     } catch (err) {
       setConsoleToast(err instanceof Error ? err.message : '削除に失敗しました');
@@ -587,10 +617,134 @@ export function OwnerConsoleModal({
     }
   };
 
+  const handleFullDeleteUser = async (targetUserId: string, nickname: string) => {
+    if (confirmDeleteUserId !== targetUserId) {
+      setConfirmDeleteUserId(targetUserId);
+      return;
+    }
+    setDeletingUserId(targetUserId);
+    try {
+      await deleteUserAccountCompletely(targetUserId);
+      setConfirmDeleteUserId(null);
+      setSelectedUserIds((prev) => prev.filter((id) => id !== targetUserId));
+      setConsoleToast(`ユーザー「${nickname}」(${targetUserId}) をサーバーから完全削除しました`);
+      onUsersChanged?.();
+      if (tab === 'server') {
+        await refreshServerSnapshot();
+      }
+    } catch (err) {
+      setConsoleToast(err instanceof Error ? err.message : 'ユーザー削除に失敗しました');
+    } finally {
+      setDeletingUserId(null);
+    }
+  };
+
+  const handlePurgeTestUsersAndPosts = async () => {
+    setIsPurgingTests(true);
+    try {
+      const res = await purgeTestUsersAndVoomPosts();
+      setSelectedUserIds([]);
+      setConfirmBatchDeleteUsers(false);
+      setConsoleToast(
+        `テスト整理完了: ユーザー ${res.deletedUsers}人 / VOOM投稿 ${res.deletedPosts}件を削除しました`
+      );
+      onUsersChanged?.();
+      if (tab === 'server') {
+        await refreshServerSnapshot();
+      }
+    } catch (err) {
+      setConsoleToast(err instanceof Error ? err.message : 'テストデータ整理に失敗しました');
+    } finally {
+      setIsPurgingTests(false);
+    }
+  };
+
+  const toggleSelectUser = (targetUserId: string) => {
+    setConfirmBatchDeleteUsers(false);
+    setSelectedUserIds((prev) =>
+      prev.includes(targetUserId)
+        ? prev.filter((id) => id !== targetUserId)
+        : [...prev, targetUserId]
+    );
+  };
+
+  const handleBatchDeleteUsers = async () => {
+    if (selectedUserIds.length === 0) return;
+    if (!confirmBatchDeleteUsers) {
+      setConfirmBatchDeleteUsers(true);
+      return;
+    }
+    setIsBatchDeletingUsers(true);
+    try {
+      const res = await deleteUsersCompletelyBatch(selectedUserIds);
+      setSelectedUserIds([]);
+      setConfirmBatchDeleteUsers(false);
+      setConsoleToast(
+        res.failedCount > 0
+          ? `一括削除完了: ${res.deletedCount}人削除 / ${res.failedCount}人失敗`
+          : `選択した ${res.deletedCount}人のアカウントを完全削除しました`
+      );
+      onUsersChanged?.();
+      if (tab === 'server') {
+        await refreshServerSnapshot();
+      }
+    } catch (err) {
+      setConsoleToast(err instanceof Error ? err.message : '一括ユーザー削除に失敗しました');
+    } finally {
+      setIsBatchDeletingUsers(false);
+    }
+  };
+
+  const getServerItemKey = (item: ServerResourceItem) =>
+    `${item.category}:${item.collectionPath}:${item.id}`;
+
+  const toggleSelectServerItem = (key: string) => {
+    setConfirmBatchDeleteServer(false);
+    setSelectedServerKeys((prev) =>
+      prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]
+    );
+  };
+
+  const handleBatchDeleteServerItems = async () => {
+    if (!serverSnapshot || selectedServerKeys.length === 0) return;
+    if (!confirmBatchDeleteServer) {
+      setConfirmBatchDeleteServer(true);
+      return;
+    }
+    const keySet = new Set(selectedServerKeys);
+    const targetItems = serverSnapshot.items.filter((item) => keySet.has(getServerItemKey(item)));
+    if (targetItems.length === 0) return;
+
+    setIsBatchDeletingServer(true);
+    try {
+      const res = await deleteServerItemsBatch({
+        items: targetItems,
+        currentOwnerId: profile.userId,
+      });
+      setSelectedServerKeys([]);
+      setConfirmBatchDeleteServer(false);
+      setConsoleToast(
+        res.failedCount > 0
+          ? `一括削除完了: ${res.deletedCount}件削除 / ${res.failedCount}件失敗`
+          : `選択した ${res.deletedCount}件をサーバーから削除しました`
+      );
+      if (targetItems.some((item) => item.category === 'user')) {
+        onUsersChanged?.();
+      }
+      await refreshServerSnapshot();
+    } catch (err) {
+      setConsoleToast(err instanceof Error ? err.message : '一括サーバー削除に失敗しました');
+    } finally {
+      setIsBatchDeletingServer(false);
+    }
+  };
+
   const renderUserCard = (u: DiscoveredUserEntry, context: 'room' | 'global' = 'global') => {
     const isSelf = u.userId === profile.userId;
     const isFriend = friends.some((f) => f.friendId === u.userId);
     const activeBan = activeBanMap.get(u.userId);
+    const canMultiSelect = context === 'global' && multiSelectUsers && !isSelf && u.userId.startsWith('u_');
+    const isSelected = selectedUserIds.includes(u.userId);
     const sourceBadge =
       u.source === 'self'
         ? 'あなた'
@@ -610,9 +764,33 @@ export function OwnerConsoleModal({
       <div
         key={`${context}-${u.userId}`}
         data-testid={`owner-${context}-user-row-${u.userId}`}
-        className="p-3 rounded-2xl border border-slate-200 bg-white hover:border-amber-300/80 transition-colors space-y-2"
+        className={`p-3 rounded-2xl border transition-colors space-y-2 ${
+          canMultiSelect && isSelected
+            ? 'border-rose-400 bg-rose-50/40 ring-1 ring-rose-300'
+            : 'border-slate-200 bg-white hover:border-amber-300/80'
+        }`}
       >
         <div className="flex items-center gap-3">
+          {canMultiSelect && (
+            <button
+              type="button"
+              data-testid={`owner-user-select-${u.userId}`}
+              aria-pressed={isSelected}
+              aria-label={`${u.nickname} を選択`}
+              onClick={() => toggleSelectUser(u.userId)}
+              className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 cursor-pointer transition-colors ${
+                isSelected
+                  ? 'bg-rose-600 text-white'
+                  : 'bg-slate-100 hover:bg-slate-200 text-slate-500'
+              }`}
+            >
+              {isSelected ? (
+                <CheckSquare className="w-4 h-4" aria-hidden="true" />
+              ) : (
+                <Square className="w-4 h-4" aria-hidden="true" />
+              )}
+            </button>
+          )}
           <div className="relative shrink-0">
             <Avatar
               name={u.nickname}
@@ -734,6 +912,26 @@ export function OwnerConsoleModal({
                 </button>
               )
             )}
+            <button
+              type="button"
+              disabled={deletingUserId === u.userId}
+              data-testid={`owner-delete-user-btn-${u.userId}`}
+              onClick={() => void handleFullDeleteUser(u.userId, u.nickname)}
+              className={`min-h-[34px] px-2.5 rounded-xl text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer ${
+                confirmDeleteUserId === u.userId
+                  ? 'bg-red-600 text-white shadow-xs'
+                  : 'bg-slate-100 hover:bg-red-50 border border-slate-200 text-slate-700 hover:text-red-700'
+              }`}
+            >
+              <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>
+                {deletingUserId === u.userId
+                  ? '削除中'
+                  : confirmDeleteUserId === u.userId
+                    ? '確定削除'
+                    : '完全削除'}
+              </span>
+            </button>
           </div>
         )}
       </div>
@@ -987,6 +1185,126 @@ export function OwnerConsoleModal({
                   <Download className="w-3.5 h-3.5" aria-hidden="true" />
                   <span>JSON出力</span>
                 </button>
+              </div>
+
+              {/* One-click Test User & Test VOOM Cleanup Banner + Multi-select Batch Deletion */}
+              <div className="rounded-2xl bg-rose-50/80 border border-rose-200 px-3.5 py-2.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="min-w-0">
+                    <p className="text-xs font-extrabold text-rose-900">
+                      テストアカウント整理・複数選択一括削除
+                    </p>
+                    <p className="text-[11px] text-rose-700">
+                      「テスト」「テスト太郎」等の一括整理や、任意のアカウントを複数選んで削除できます
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                    <button
+                      type="button"
+                      data-testid="owner-users-multiselect-toggle"
+                      onClick={() => {
+                        setMultiSelectUsers((prev) => {
+                          const next = !prev;
+                          if (!next) {
+                            setSelectedUserIds([]);
+                            setConfirmBatchDeleteUsers(false);
+                          }
+                          return next;
+                        });
+                      }}
+                      className={`min-h-[34px] px-3 rounded-xl border text-[11px] font-bold flex items-center gap-1 cursor-pointer ${
+                        multiSelectUsers
+                          ? 'bg-slate-900 border-slate-900 text-white'
+                          : 'bg-white border-rose-200 text-rose-800 hover:bg-rose-100'
+                      }`}
+                    >
+                      <CheckSquare className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>{multiSelectUsers ? '複数選択中' : '複数選択'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isPurgingTests}
+                      data-testid="owner-purge-tests-btn"
+                      onClick={() => void handlePurgeTestUsersAndPosts()}
+                      className="min-h-[34px] px-3 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>{isPurgingTests ? '整理中...' : 'テストを一括削除'}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {multiSelectUsers && (
+                  <div
+                    data-testid="owner-users-batch-toolbar"
+                    className="pt-2 border-t border-rose-200/80 flex items-center justify-between gap-2 flex-wrap"
+                  >
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="text-[11px] font-extrabold text-rose-900 tabular-nums">
+                        選択中: {selectedUserIds.length}人
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const selectable = filteredUsers
+                            .filter(
+                              (u) => u.userId !== profile.userId && u.userId.startsWith('u_')
+                            )
+                            .map((u) => u.userId);
+                          setSelectedUserIds(selectable);
+                          setConfirmBatchDeleteUsers(false);
+                        }}
+                        className="min-h-[28px] px-2.5 rounded-lg bg-white border border-rose-200 hover:bg-rose-100 text-[11px] font-semibold text-rose-900 cursor-pointer"
+                      >
+                        表示中を全選択
+                      </button>
+                      {selectedUserIds.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedUserIds([]);
+                            setConfirmBatchDeleteUsers(false);
+                          }}
+                          className="min-h-[28px] px-2.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-[11px] font-semibold text-slate-600 cursor-pointer"
+                        >
+                          選択解除
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      {confirmBatchDeleteUsers && (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmBatchDeleteUsers(false)}
+                          className="min-h-[30px] px-2.5 rounded-lg bg-white border border-slate-300 text-[11px] font-semibold text-slate-700 cursor-pointer"
+                        >
+                          取消
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={selectedUserIds.length === 0 || isBatchDeletingUsers}
+                        data-testid="owner-users-batch-delete-btn"
+                        onClick={() => void handleBatchDeleteUsers()}
+                        className={`min-h-[30px] px-3 rounded-lg text-[11px] font-extrabold flex items-center gap-1 cursor-pointer disabled:opacity-45 ${
+                          confirmBatchDeleteUsers
+                            ? 'bg-red-700 hover:bg-red-800 text-white shadow-xs'
+                            : 'bg-rose-600 hover:bg-rose-700 text-white'
+                        }`}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>
+                          {isBatchDeletingUsers
+                            ? '一括削除中...'
+                            : confirmBatchDeleteUsers
+                              ? `確定削除 (${selectedUserIds.length}人)`
+                              : `選択削除 (${selectedUserIds.length}人)`}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div className="space-y-2.5">
@@ -1440,6 +1758,16 @@ export function OwnerConsoleModal({
                   <div className="flex items-center gap-1.5">
                     <button
                       type="button"
+                      disabled={isPurgingTests}
+                      data-testid="server-purge-tests-btn"
+                      onClick={() => void handlePurgeTestUsersAndPosts()}
+                      className="min-h-[34px] px-2.5 rounded-xl bg-rose-50 hover:bg-rose-100 border border-rose-200 disabled:opacity-50 text-rose-700 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>{isPurgingTests ? '整理中' : 'テスト削除'}</span>
+                    </button>
+                    <button
+                      type="button"
                       disabled={serverLoading}
                       onClick={() => void refreshServerSnapshot()}
                       className="min-h-[34px] px-3 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-[11px] font-bold flex items-center gap-1.5 cursor-pointer"
@@ -1459,12 +1787,48 @@ export function OwnerConsoleModal({
 
                 {serverSnapshot && (
                   <>
+                    {/* Spark 1.00 GiB Capacity & Remaining Estimate */}
+                    <div
+                      data-testid="server-quota-card"
+                      className="rounded-xl bg-slate-900 text-white p-3 space-y-2"
+                    >
+                      <div className="flex items-center justify-between gap-2 text-xs flex-wrap">
+                        <span className="font-bold text-slate-200">
+                          残りサーバー容量（Spark 1.00 GiB 推定目安）
+                        </span>
+                        <span className="px-2 py-0.5 rounded bg-white/10 font-mono text-[10px] text-emerald-300 tabular-nums">
+                          高速計測: {serverSnapshot.elapsedMs}ms
+                        </span>
+                      </div>
+                      <div className="h-2.5 rounded-full bg-slate-800 overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-gradient-to-r from-[#06C755] to-sky-400 transition-all"
+                          style={{
+                            width: `${Math.max(
+                              2,
+                              Math.min(100, 100 - serverSnapshot.remainingPercent)
+                            )}%`,
+                          }}
+                        />
+                      </div>
+                      <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums flex-wrap">
+                        <span className="text-slate-300">
+                          推定DB使用量: {formatBytesHuman(serverSnapshot.estimatedDatabaseBytes)} /{' '}
+                          {formatBytesHuman(serverSnapshot.quotaBytes)}
+                        </span>
+                        <span className="font-extrabold text-[#8DE055]">
+                          残り約 {formatBytesHuman(serverSnapshot.remainingBytes)} (
+                          {serverSnapshot.remainingPercent}%)
+                        </span>
+                      </div>
+                    </div>
+
                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center">
                       <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-2.5">
                         <p className="text-sm font-extrabold text-slate-900 tabular-nums">
                           {formatBytesHuman(serverSnapshot.estimatedTotalBytes)}
                         </p>
-                        <p className="text-[10px] text-slate-500">サンプリング容量</p>
+                        <p className="text-[10px] text-slate-500">サンプル容量</p>
                       </div>
                       <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-2.5">
                         <p className="text-sm font-extrabold text-slate-900 tabular-nums">
@@ -1530,16 +1894,110 @@ export function OwnerConsoleModal({
                     </button>
                   </div>
 
-                  <button
-                    type="button"
-                    disabled={!classicServerDumpText}
-                    onClick={handleDownloadClassicDump}
-                    className="min-h-[32px] px-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 disabled:opacity-45 text-slate-700 text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
-                  >
-                    <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>.txt保存</span>
-                  </button>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <button
+                      type="button"
+                      data-testid="server-multiselect-toggle"
+                      onClick={() => {
+                        setMultiSelectServer((prev) => {
+                          const next = !prev;
+                          if (!next) {
+                            setSelectedServerKeys([]);
+                            setConfirmBatchDeleteServer(false);
+                          }
+                          return next;
+                        });
+                      }}
+                      className={`min-h-[32px] px-2.5 rounded-xl text-[11px] font-bold flex items-center gap-1 cursor-pointer border ${
+                        multiSelectServer
+                          ? 'bg-slate-900 border-slate-900 text-white'
+                          : 'bg-slate-100 border-slate-200 hover:bg-slate-200 text-slate-700'
+                      }`}
+                    >
+                      <CheckSquare className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>{multiSelectServer ? '複数選択中' : '複数選択'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!classicServerDumpText}
+                      onClick={handleDownloadClassicDump}
+                      className="min-h-[32px] px-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 disabled:opacity-45 text-slate-700 text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>.txt保存</span>
+                    </button>
+                  </div>
                 </div>
+
+                {multiSelectServer && (
+                  <div
+                    data-testid="server-batch-toolbar"
+                    className="rounded-xl bg-rose-50 border border-rose-200 px-3 py-2 flex items-center justify-between gap-2 flex-wrap"
+                  >
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="text-[11px] font-extrabold text-rose-900 tabular-nums">
+                        選択中: {selectedServerKeys.length}件
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const selectable = filteredServerItems
+                            .filter((item) => !(item.category === 'user' && item.id === profile.userId))
+                            .map((item) => getServerItemKey(item));
+                          setSelectedServerKeys(selectable);
+                          setConfirmBatchDeleteServer(false);
+                        }}
+                        className="min-h-[28px] px-2.5 rounded-lg bg-white border border-rose-200 hover:bg-rose-100 text-[11px] font-semibold text-rose-900 cursor-pointer"
+                      >
+                        表示中を全選択
+                      </button>
+                      {selectedServerKeys.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedServerKeys([]);
+                            setConfirmBatchDeleteServer(false);
+                          }}
+                          className="min-h-[28px] px-2.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-[11px] font-semibold text-slate-600 cursor-pointer"
+                        >
+                          選択解除
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      {confirmBatchDeleteServer && (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmBatchDeleteServer(false)}
+                          className="min-h-[30px] px-2.5 rounded-lg bg-white border border-slate-300 text-[11px] font-semibold text-slate-700 cursor-pointer"
+                        >
+                          取消
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={selectedServerKeys.length === 0 || isBatchDeletingServer}
+                        data-testid="server-batch-delete-btn"
+                        onClick={() => void handleBatchDeleteServerItems()}
+                        className={`min-h-[30px] px-3 rounded-lg text-[11px] font-extrabold flex items-center gap-1 cursor-pointer disabled:opacity-45 ${
+                          confirmBatchDeleteServer
+                            ? 'bg-red-700 hover:bg-red-800 text-white shadow-xs'
+                            : 'bg-rose-600 hover:bg-rose-700 text-white'
+                        }`}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>
+                          {isBatchDeletingServer
+                            ? '一括削除中...'
+                            : confirmBatchDeleteServer
+                              ? `確定削除 (${selectedServerKeys.length}件)`
+                              : `選択削除 (${selectedServerKeys.length}件)`}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 <div className="relative flex items-center">
                   <Search
@@ -1607,24 +2065,41 @@ export function OwnerConsoleModal({
                       [CLASSIC DELETE COMMANDS] 対象を選択してサーバーから削除:
                     </p>
                     {filteredServerItems.map((item, idx) => {
-                      const key = `${item.category}:${item.collectionPath}:${item.id}`;
+                      const key = getServerItemKey(item);
                       const isSelfUser = item.category === 'user' && item.id === profile.userId;
                       const confirming = confirmDeleteKey === key;
                       const deleting = deletingItemKey === key;
+                      const isSelected = selectedServerKeys.includes(key);
                       return (
                         <div
                           key={key}
                           className="flex items-center justify-between gap-2 py-1 border-b border-slate-900 last:border-b-0"
                         >
-                          <div className="min-w-0 truncate">
-                            <span className="text-slate-500">
-                              [{String(idx + 1).padStart(3, '0')}]
-                            </span>{' '}
-                            <span className="text-amber-300 uppercase">[{item.category}]</span>{' '}
-                            <span className="text-white">{item.title}</span>{' '}
-                            <span className="text-slate-400">
-                              ({item.collectionPath}/{item.id}) {formatBytesHuman(item.sizeBytes)}
-                            </span>
+                          <div className="flex items-center gap-2 min-w-0">
+                            {multiSelectServer && !isSelfUser && (
+                              <button
+                                type="button"
+                                aria-pressed={isSelected}
+                                onClick={() => toggleSelectServerItem(key)}
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 cursor-pointer ${
+                                  isSelected
+                                    ? 'bg-rose-600 text-white'
+                                    : 'bg-slate-800 text-slate-400 hover:text-white'
+                                }`}
+                              >
+                                {isSelected ? '[x]' : '[ ]'}
+                              </button>
+                            )}
+                            <div className="min-w-0 truncate">
+                              <span className="text-slate-500">
+                                [{String(idx + 1).padStart(3, '0')}]
+                              </span>{' '}
+                              <span className="text-amber-300 uppercase">[{item.category}]</span>{' '}
+                              <span className="text-white">{item.title}</span>{' '}
+                              <span className="text-slate-400">
+                                ({item.collectionPath}/{item.id}) {formatBytesHuman(item.sizeBytes)}
+                              </span>
+                            </div>
                           </div>
                           {isSelfUser ? (
                             <span className="text-[10px] text-slate-500 shrink-0">[SELF]</span>
@@ -1661,17 +2136,42 @@ export function OwnerConsoleModal({
               ) : (
                 <div className="space-y-2">
                   {filteredServerItems.map((item) => {
-                    const key = `${item.category}:${item.collectionPath}:${item.id}`;
+                    const key = getServerItemKey(item);
                     const isSelfUser = item.category === 'user' && item.id === profile.userId;
                     const confirming = confirmDeleteKey === key;
                     const deleting = deletingItemKey === key;
+                    const isSelected = selectedServerKeys.includes(key);
                     return (
                       <div
                         key={key}
                         data-testid={`server-item-${item.category}-${item.id}`}
-                        className="rounded-2xl bg-white border border-slate-200 p-3 flex items-start justify-between gap-3"
+                        className={`rounded-2xl border p-3 flex items-start justify-between gap-3 ${
+                          multiSelectServer && isSelected
+                            ? 'bg-rose-50/40 border-rose-400 ring-1 ring-rose-300'
+                            : 'bg-white border-slate-200'
+                        }`}
                       >
                         <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                          {multiSelectServer && !isSelfUser && (
+                            <button
+                              type="button"
+                              data-testid={`server-select-${item.category}-${item.id}`}
+                              aria-pressed={isSelected}
+                              aria-label={`${item.title} を選択`}
+                              onClick={() => toggleSelectServerItem(key)}
+                              className={`w-7 h-7 mt-0.5 rounded-lg flex items-center justify-center shrink-0 cursor-pointer transition-colors ${
+                                isSelected
+                                  ? 'bg-rose-600 text-white'
+                                  : 'bg-slate-100 hover:bg-slate-200 text-slate-500'
+                              }`}
+                            >
+                              {isSelected ? (
+                                <CheckSquare className="w-4 h-4" aria-hidden="true" />
+                              ) : (
+                                <Square className="w-4 h-4" aria-hidden="true" />
+                              )}
+                            </button>
+                          )}
                           {item.imageUrl && (
                             <img
                               src={item.imageUrl}

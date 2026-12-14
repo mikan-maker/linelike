@@ -170,9 +170,10 @@ export interface ChatMessage {
   senderOwnerStyle?: OwnerStyleId;
   senderOwnerTitle?: string;
   senderOwnerEpoch?: number;
-  type: 'text' | 'image' | 'sticker' | 'voice';
+  type: 'text' | 'image' | 'sticker' | 'voice' | 'video';
   text: string;
   imageUrl: string;
+  videoUrl?: string;
   stickerId: string;
   audioUrl: string;
   audioDurationSec: number;
@@ -671,6 +672,7 @@ export function getMessagePreviewText(
   msg: Pick<ChatMessage, 'type' | 'text' | 'stickerId'>
 ): string {
   if (msg.type === 'image') return '画像を送信しました';
+  if (msg.type === 'video') return '動画を送信しました';
   if (msg.type === 'sticker') return 'スタンプを送信しました';
   if (msg.type === 'voice') return '音声メッセージを送信しました';
   return msg.text.replace(/\s+/g, ' ').trim().slice(0, 100);
@@ -1273,6 +1275,7 @@ export function formatTranscriptText(
     let content = '';
     if (m.type === 'text') content = m.text;
     else if (m.type === 'image') content = '[画像]';
+    else if (m.type === 'video') content = '[動画]';
     else if (m.type === 'sticker') content = `[スタンプ: ${m.stickerId}]`;
     else if (m.type === 'voice') content = `[ボイスメッセージ ${formatCallDuration(m.audioDurationSec)}]`;
     lines.push(`[${timeLabel}] ${m.senderName}: ${content}`);
@@ -2513,9 +2516,11 @@ export function buildRoomSummaryPrompt(
           ? m.text
           : m.type === 'image'
             ? '[画像]'
-            : m.type === 'sticker'
-              ? '[スタンプ]'
-              : '[音声メッセージ]';
+            : m.type === 'video'
+              ? '[動画]'
+              : m.type === 'sticker'
+                ? '[スタンプ]'
+                : '[音声メッセージ]';
       return `${m.senderName}: ${content}`;
     })
     .join('\n');
@@ -2930,6 +2935,7 @@ export interface RoomConversationStats {
   totalMessages: number;
   textCount: number;
   imageCount: number;
+  videoCount: number;
   stickerCount: number;
   voiceCount: number;
   reactionCount: number;
@@ -2947,6 +2953,7 @@ export function computeRoomStats(
 ): RoomConversationStats {
   let textCount = 0;
   let imageCount = 0;
+  let videoCount = 0;
   let stickerCount = 0;
   let voiceCount = 0;
   let reactionCount = 0;
@@ -2955,6 +2962,7 @@ export function computeRoomStats(
   for (const m of messages) {
     if (m.type === 'text') textCount += 1;
     else if (m.type === 'image') imageCount += 1;
+    else if (m.type === 'video') videoCount += 1;
     else if (m.type === 'sticker') stickerCount += 1;
     else if (m.type === 'voice') voiceCount += 1;
 
@@ -2985,6 +2993,7 @@ export function computeRoomStats(
     totalMessages,
     textCount,
     imageCount,
+    videoCount,
     stickerCount,
     voiceCount,
     reactionCount,
@@ -3031,15 +3040,19 @@ export function deriveFriendRequestId(fromUserId: string, toUserId: string): str
   return `freq_${sha256Hex(`${fromUserId}__${toUserId}`).slice(0, 48)}`;
 }
 
-// --- LINE VOOM (Image-Only 24h Stories & Photo/Status Timeline, Strictly NO Video) ---
+// --- LINE VOOM (Images, Landscape Video, Short Video, 24h Auto-Delete Stories via d.kuku.lu) ---
 
 export const VOOM_STORY_TTL_MS = 24 * 60 * 60 * 1000;
 export const MAX_VOOM_CAPTION_LENGTH = 500;
 export const MAX_VOOM_COMMENT_LENGTH = 300;
 
+export type VoomPostKind = 'story' | 'post' | 'landscape' | 'short';
+export type VoomMediaType = 'none' | 'image' | 'video';
+
 export interface VoomPost {
   postId: string;
-  kind: 'story' | 'post';
+  kind: VoomPostKind;
+  mediaType?: VoomMediaType;
   authorId: string;
   authorName: string;
   authorAvatarUrl: string;
@@ -3050,6 +3063,8 @@ export interface VoomPost {
   authorOwnerEpoch?: number;
   caption: string;
   imageUrl: string;
+  videoUrl?: string;
+  mediaDurationSec?: number;
   likes: Record<string, string>;
   commentCount: number;
   expiresAtMs: number;
@@ -3073,11 +3088,19 @@ export interface VoomComment {
 }
 
 export function isVoomStoryActive(
-  post: Pick<VoomPost, 'kind' | 'expiresAtMs' | 'imageUrl'>,
+  post: Pick<VoomPost, 'kind' | 'expiresAtMs' | 'imageUrl' | 'videoUrl'>,
   nowMs: number = Date.now()
 ): boolean {
-  if (post.kind !== 'story' || !post.imageUrl) return false;
+  if (post.kind !== 'story') return false;
+  if (!post.imageUrl && !post.videoUrl) return false;
   return post.expiresAtMs === 0 || post.expiresAtMs > nowMs;
+}
+
+export function isVoomPostExpired(
+  post: Pick<VoomPost, 'kind' | 'expiresAtMs'>,
+  nowMs: number = Date.now()
+): boolean {
+  return post.kind === 'story' && post.expiresAtMs > 0 && post.expiresAtMs <= nowMs;
 }
 
 export interface VoomAuthorStoryGroup {
@@ -3138,7 +3161,9 @@ export function toggleVoomLikeMap(
   return next;
 }
 
-// --- Owner Server Status Monitoring & Classic Text Deletion Console ---
+// --- Owner Server Status Monitoring, Quota Capacity & Classic Text Deletion Console ---
+
+export const SPARK_QUOTA_BYTES = 1024 * 1024 * 1024; // 1.00 GiB (Firestore Spark free tier storage reference)
 
 export type ServerResourceCategory =
   | 'room'
@@ -3173,10 +3198,52 @@ export interface ServerStatusCounts {
 
 export interface ServerStatusSummary {
   sampledAtMs: number;
+  elapsedMs: number;
   counts: ServerStatusCounts;
   estimatedTotalBytes: number;
+  estimatedDatabaseBytes: number;
+  quotaBytes: number;
+  remainingBytes: number;
+  remainingPercent: number;
   loadLevel: 'healthy' | 'elevated' | 'heavy';
   items: ServerResourceItem[];
+}
+
+export function computeServerQuotaSummary(
+  estimatedSampleBytes: number,
+  counts: ServerStatusCounts,
+  sampledCounts?: {
+    users?: number;
+    voomPosts?: number;
+    customStickers?: number;
+  }
+): {
+  estimatedDatabaseBytes: number;
+  quotaBytes: number;
+  remainingBytes: number;
+  remainingPercent: number;
+} {
+  const safeSample = Math.max(0, Math.round(estimatedSampleBytes));
+  const extraUsers = Math.max(0, counts.users - (sampledCounts?.users ?? counts.users));
+  const extraVoom = Math.max(0, counts.voomPosts - (sampledCounts?.voomPosts ?? counts.voomPosts));
+  const extraStickers = Math.max(
+    0,
+    counts.customStickers - (sampledCounts?.customStickers ?? counts.customStickers)
+  );
+  // Conservative average estimate per unsampled doc
+  const extrapolatedTail = extraUsers * 1200 + extraVoom * 4096 + extraStickers * 24576;
+  const estimatedDatabaseBytes = safeSample + extrapolatedTail;
+  const remainingBytes = Math.max(0, SPARK_QUOTA_BYTES - estimatedDatabaseBytes);
+  const remainingPercent = Number(
+    Math.max(0, Math.min(100, (remainingBytes / SPARK_QUOTA_BYTES) * 100)).toFixed(2)
+  );
+
+  return {
+    estimatedDatabaseBytes,
+    quotaBytes: SPARK_QUOTA_BYTES,
+    remainingBytes,
+    remainingPercent,
+  };
 }
 
 export function computeServerLoadLevel(
@@ -3204,7 +3271,8 @@ export function formatBytesHuman(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
   if (bytes < 1024) return `${Math.round(bytes)} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
 const CATEGORY_TAG_MAP: Record<ServerResourceCategory, string> = {
@@ -3219,7 +3287,10 @@ const CATEGORY_TAG_MAP: Record<ServerResourceCategory, string> = {
 
 export function formatServerItemsAsClassicText(
   items: ReadonlyArray<ServerResourceItem>,
-  summary?: Pick<ServerStatusSummary, 'sampledAtMs' | 'counts' | 'estimatedTotalBytes' | 'loadLevel'> | null
+  summary?: Pick<
+    ServerStatusSummary,
+    'sampledAtMs' | 'elapsedMs' | 'counts' | 'estimatedTotalBytes' | 'remainingBytes' | 'remainingPercent' | 'loadLevel'
+  > | null
 ): string {
   const lines: string[] = [];
   if (summary) {
@@ -3231,7 +3302,7 @@ export function formatServerItemsAsClassicText(
           : 'HEALTHY (安定)';
     lines.push('=== LINELIKE SERVER AUDIT (CLASSIC TEXT VIEW) ===');
     lines.push(
-      `STATUS: ${loadLabel} | PAYLOAD(SAMPLE): ${formatBytesHuman(summary.estimatedTotalBytes)} | SAMPLED: ${new Date(summary.sampledAtMs).toLocaleString('ja-JP')}`
+      `STATUS: ${loadLabel} | PAYLOAD(SAMPLE): ${formatBytesHuman(summary.estimatedTotalBytes)} | REMAIN(EST): ${formatBytesHuman(summary.remainingBytes)} (${summary.remainingPercent}%) | TIME: ${summary.elapsedMs}ms | SAMPLED: ${new Date(summary.sampledAtMs).toLocaleString('ja-JP')}`
     );
     lines.push(
       `COUNTS: USERS=${summary.counts.users} ROOMS=${summary.counts.rooms} MSGS=${summary.counts.sampledMessages} VOOM=${summary.counts.voomPosts} STICKERS=${summary.counts.customStickers} REQ=${summary.counts.friendRequests} BANS=${summary.counts.bans}`
@@ -3256,6 +3327,41 @@ export function formatServerItemsAsClassicText(
   });
 
   return lines.join('\n');
+}
+
+// --- Test User & Test Post Detection Helpers ---
+
+export function isLikelyTestUserName(nickname: string): boolean {
+  const clean = nickname.trim().toLowerCase();
+  if (!clean) return false;
+  if (
+    clean === 'テスト' ||
+    clean === 'てすと' ||
+    clean === 'テスト太郎' ||
+    clean === 'テスト花子' ||
+    clean === 'スタンプ検証' ||
+    clean === 'test' ||
+    clean === 'testuser' ||
+    clean.startsWith('テスト_') ||
+    clean.startsWith('テストユーザー') ||
+    clean.startsWith('みかんテスト') ||
+    clean.startsWith('verifytemp') ||
+    clean.startsWith('playwright')
+  ) {
+    return true;
+  }
+  return /^テスト[0-9０-９]*$/.test(clean);
+}
+
+export function isLikelyTestVoomCaption(caption: string): boolean {
+  const clean = caption.trim();
+  if (!clean) return false;
+  return (
+    clean.includes('Playwrightからテスト') ||
+    clean === 'テスト投稿' ||
+    clean === 'テストVOOM' ||
+    clean === 'テスト'
+  );
 }
 
 // --- Split Bill Convenience Tool ---
@@ -3293,4 +3399,202 @@ export function calculateSplitBill(params: {
     remainderYen: Math.max(0, totalCollectedYen - total),
   };
 }
+
+// --- Application Version & Evolution History ---
+
+export const APP_VERSION = 'V.5.0.0' as const;
+
+export interface AppChangelogEntry {
+  version: string;
+  title: string;
+  dateLabel: string;
+  highlights: string[];
+}
+
+export const APP_CHANGELOG: ReadonlyArray<AppChangelogEntry> = [
+  {
+    version: 'V.5.0.0',
+    title: 'd.kuku.lu 動画・画像対応＆高速サーバー管理＆便利ツール拡充',
+    dateLabel: '大型アップデート 第5波',
+    highlights: [
+      'd.kuku.lu 連携で画像・動画をダイレクト再生（VOOM横動画・ショート動画・24時間自動消去ストーリー・トーク動画送信）',
+      'サーバー監視計測を大幅高速化し、推定使用量と残りサーバー容量 (1.00 GiB基準) を即座に表示',
+      'オーナーコンソールにアカウント完全削除機能とテストユーザー・テスト投稿一括整理を追加',
+      '便利ツールスイート（税率対応 割り勘電卓・即席QR生成・あみだチーム分け・イベントカウントダウン・文字数/バイト数チェッカー）を追加',
+      '右下にバージョン表記（クリックで更新履歴）を常設',
+    ],
+  },
+  {
+    version: 'V.4.5.0',
+    title: 'LINE VOOM＆グローバルフレンド検索＆サーバー負荷監視',
+    dateLabel: '大型アップデート 第4.5波',
+    highlights: [
+      'LINE VOOM（画像タイムライン＆24時間ストーリー）とミニゲームハブを搭載',
+      '全登録ユーザーの検索・申請機能とオーナー即時追加権限を実装',
+      'クラシックテキスト表示付きサーバー監査＆リソース削除コンソールを追加',
+    ],
+  },
+  {
+    version: 'V.4.0.0',
+    title: 'VIP / Owner 権限分離・カスタムスタンプ・一定期間BAN',
+    dateLabel: '大型アップデート 第4波',
+    highlights: [
+      'VIP（コード閲覧専用・固定💎VIP装飾）と豪華Ownerモードを分離',
+      '誰でも画像をカスタムスタンプ登録して全員で使える共有スタンプ機能',
+      '一定期間BAN・部屋ロック・低速モード・画像連投スパム警告を追加',
+    ],
+  },
+  {
+    version: 'V.3.0.0',
+    title: 'AIフレンド＆Web Pushバックグラウンド通知＆クイック検索',
+    dateLabel: '大型アップデート 第3波',
+    highlights: [
+      'AIフレンド「りん」・AI返信提案・AI整文・AI会話要約を実装',
+      'iOS/iPadOS/Desktop向けWeb Push通知・通知履歴・スター＆全体横断検索を追加',
+      'Ctrl/⌘+K クイック移動スイッチャーを実装',
+    ],
+  },
+  {
+    version: 'V.1.0.0 ~ V.2.0.0',
+    title: '初期公開＆リアルタイムトーク基盤・音声通話・ツール強化',
+    dateLabel: '第1〜2波',
+    highlights: [
+      'アカウント不要で始められるLINE風リアルタイムトーク・DM・グループ・合言葉ルーム',
+      '音声メッセージ・絵文字リアクション・リプライ・予約送信・消えるメッセージ',
+      'WebRTC音声/ビデオ通話・ステルス既読・投票・共有ノート・きせかえ壁紙',
+    ],
+  },
+];
+
+// --- Pure Convenience Utilities (Team Split, Countdowns, Text Counter) ---
+
+export function splitMembersIntoTeams(
+  membersInput: ReadonlyArray<string>,
+  teamCount: number,
+  randFn: () => number = Math.random
+): Array<{ teamName: string; members: string[] }> {
+  const clean = Array.from(
+    new Set(membersInput.map((m) => m.trim()).filter(Boolean))
+  );
+  if (clean.length === 0) return [];
+  const count = Math.max(2, Math.min(6, Math.round(teamCount) || 2, clean.length));
+
+  const shuffled = [...clean];
+  for (let i = shuffled.length - 1; i > 0; i--) {
+    const r = Math.min(0.999999999, Math.max(0, randFn()));
+    const j = Math.floor(r * (i + 1));
+    const tmp = shuffled[i];
+    shuffled[i] = shuffled[j];
+    shuffled[j] = tmp;
+  }
+
+  const labels = ['チームA', 'チームB', 'チームC', 'チームD', 'チームE', 'チームF'];
+  const teams = Array.from({ length: count }, (_, idx) => ({
+    teamName: labels[idx] ?? `チーム${idx + 1}`,
+    members: [] as string[],
+  }));
+
+  shuffled.forEach((member, idx) => {
+    teams[idx % count].members.push(member);
+  });
+
+  return teams;
+}
+
+export interface EventCountdownItem {
+  id: string;
+  title: string;
+  targetAtMs: number;
+}
+
+export function computeEventCountdown(
+  targetAtMs: number,
+  nowMs: number = Date.now()
+): {
+  isPast: boolean;
+  days: number;
+  hours: number;
+  minutes: number;
+  label: string;
+} {
+  const diff = targetAtMs - nowMs;
+  if (diff <= 0) {
+    const passedHours = Math.floor(Math.abs(diff) / (60 * 60 * 1000));
+    return {
+      isPast: true,
+      days: 0,
+      hours: 0,
+      minutes: 0,
+      label: passedHours < 24 ? '達成済み / 当日' : `${Math.floor(passedHours / 24)}日前に終了`,
+    };
+  }
+  const totalMinutes = Math.ceil(diff / 60_000);
+  const days = Math.floor(totalMinutes / (60 * 24));
+  const hours = Math.floor((totalMinutes % (60 * 24)) / 60);
+  const minutes = totalMinutes % 60;
+  const label =
+    days > 0
+      ? `あと ${days}日 ${hours}時間`
+      : hours > 0
+        ? `あと ${hours}時間 ${minutes}分`
+        : `あと ${minutes}分`;
+  return { isPast: false, days, hours, minutes, label };
+}
+
+export function analyzeTextMetrics(text: string): {
+  chars: number;
+  charsNoSpaces: number;
+  lines: number;
+  words: number;
+  utf8Bytes: number;
+} {
+  const chars = Array.from(text).length;
+  const charsNoSpaces = Array.from(text.replace(/\s+/g, '')).length;
+  const lines = text.length === 0 ? 0 : text.split(/\r\n|\r|\n/).length;
+  const words = text.trim() ? text.trim().split(/\s+/).length : 0;
+  let utf8Bytes = 0;
+  if (typeof TextEncoder !== 'undefined') {
+    utf8Bytes = new TextEncoder().encode(text).length;
+  } else {
+    utf8Bytes = chars * 2;
+  }
+  return { chars, charsNoSpaces, lines, words, utf8Bytes };
+}
+
+const EVENT_COUNTDOWNS_KEY = 'line_chat_event_countdowns_v1';
+
+export function loadEventCountdowns(): EventCountdownItem[] {
+  const raw = safeGetItem(EVENT_COUNTDOWNS_KEY);
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (x): x is EventCountdownItem =>
+          Boolean(x) &&
+          typeof x.id === 'string' &&
+          typeof x.title === 'string' &&
+          typeof x.targetAtMs === 'number' &&
+          Number.isFinite(x.targetAtMs)
+      )
+      .slice(0, 20);
+  } catch {
+    return [];
+  }
+}
+
+export function saveEventCountdowns(items: ReadonlyArray<EventCountdownItem>): EventCountdownItem[] {
+  const sanitized = items
+    .map((x) => ({
+      id: x.id,
+      title: x.title.trim().slice(0, 48),
+      targetAtMs: x.targetAtMs,
+    }))
+    .filter((x) => x.id && x.title && Number.isFinite(x.targetAtMs))
+    .slice(0, 20);
+  safeSetItem(EVENT_COUNTDOWNS_KEY, JSON.stringify(sanitized));
+  return sanitized;
+}
+
 

@@ -3,6 +3,7 @@ import {
   Bell,
   BellOff,
   Bookmark,
+  Calculator,
   CheckCheck,
   Crown,
   Hash,
@@ -63,6 +64,7 @@ interface TalksTabProps {
   bookmarkCount?: number;
   onOpenNotificationsInbox?: () => void;
   onOpenBookmarksModal?: (tab?: 'bookmarks' | 'search') => void;
+  onOpenUtilitySuite?: () => void;
 }
 
 export function TalksTab({
@@ -94,6 +96,7 @@ export function TalksTab({
   bookmarkCount = 0,
   onOpenNotificationsInbox,
   onOpenBookmarksModal,
+  onOpenUtilitySuite,
 }: TalksTabProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [folderFilter, setFolderFilter] = useState<RoomFolderFilter>('all');
@@ -252,6 +255,18 @@ export function TalksTab({
             >
               <Crown className="w-3.5 h-3.5" aria-hidden="true" />
               <span>管理</span>
+            </button>
+          )}
+          {onOpenUtilitySuite && (
+            <button
+              type="button"
+              onClick={onOpenUtilitySuite}
+              aria-label="便利ツールを開く"
+              title="便利ツールスイート"
+              data-testid="open-utility-suite-btn"
+              className="min-w-[34px] min-h-[36px] px-2 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 flex items-center justify-center transition-colors cursor-pointer"
+            >
+              <Calculator className="w-4 h-4 text-[#059642]" aria-hidden="true" />
             </button>
           )}
           {onOpenQuickSwitcher && (

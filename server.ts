@@ -8,6 +8,10 @@ import {
   executePushTest,
   resolveCorsOriginHeader,
 } from './shared/pushServer';
+import {
+  executeKukuResolve,
+  executeKukuTicket,
+} from './shared/kukuMediaServer';
 
 interface VapidKeyPair {
   publicKey: string;
@@ -72,7 +76,7 @@ async function startServer() {
   app.disable('x-powered-by');
   app.use(express.json({ limit: '64kb' }));
 
-  app.use('/api/push', (req: Request, res: Response, next) => {
+  const applyApiCors = (req: Request, res: Response, next: () => void) => {
     const allowedOrigin = resolveCorsOriginHeader(
       req.headers.origin,
       process.env.CORS_ALLOWED_ORIGINS
@@ -88,7 +92,10 @@ async function startServer() {
       return;
     }
     next();
-  });
+  };
+
+  app.use('/api/push', applyApiCors);
+  app.use('/api/media', applyApiCors);
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ ok: true });
@@ -106,6 +113,27 @@ async function startServer() {
 
   app.post('/api/push/test', async (req: Request, res: Response) => {
     const result = await executePushTest(webpush, req.body);
+    res.status(result.statusCode).json(result.payload);
+  });
+
+  app.get('/api/media/health', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, provider: 'd.kuku.lu' });
+  });
+
+  app.all('/api/media/kuku-ticket', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const payload =
+      req.method === 'GET' ? req.query : req.body;
+    const result = await executeKukuTicket(payload);
+    res.status(result.statusCode).json(result.payload);
+  });
+
+  app.all('/api/media/kuku-resolve', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const payload =
+      req.method === 'GET' ? req.query : req.body;
+    const result = await executeKukuResolve(payload);
     res.status(result.statusCode).json(result.payload);
   });
 

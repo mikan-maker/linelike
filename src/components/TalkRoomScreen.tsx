@@ -49,6 +49,7 @@ import {
   sendImageMessage,
   sendStickerMessage,
   sendTextMessage,
+  sendVideoMessage,
   sendVoiceMessage,
   setTypingStatus,
   subscribeToRoom,
@@ -167,6 +168,7 @@ interface TalkRoomScreenProps {
   onScheduleMessage: (roomId: string, roomName: string, text: string, ttlSeconds: number, sendAtMs: number) => Promise<void>;
   onSendScheduledNow: (item: ScheduledMessage) => Promise<void>;
   onCancelScheduled: (id: string) => Promise<void>;
+  onOpenUtilitySuite?: () => void;
 }
 
 export function TalkRoomScreen({
@@ -205,6 +207,7 @@ export function TalkRoomScreen({
   onScheduleMessage,
   onSendScheduledNow,
   onCancelScheduled,
+  onOpenUtilitySuite,
 }: TalkRoomScreenProps) {
   const [roomMeta, setRoomMeta] = useState<RoomSummary | null>(null);
   const [roomPresence, setRoomPresence] = useState<RoomPresenceEntry[]>([]);
@@ -219,6 +222,8 @@ export function TalkRoomScreen({
   const [typingNames, setTypingNames] = useState<string[]>([]);
   const [isLoadingMessages, setIsLoadingMessages] = useState(true);
   const [isUploadingImage, setIsUploadingImage] = useState(false);
+  const [isUploadingVideo, setIsUploadingVideo] = useState(false);
+  const [videoUploadProgress, setVideoUploadProgress] = useState(0);
   const [isUploadingVoice, setIsUploadingVoice] = useState(false);
   const [isDeletingMessage, setIsDeletingMessage] = useState(false);
   const [isForwarding, setIsForwarding] = useState(false);
@@ -352,6 +357,8 @@ export function TalkRoomScreen({
       }
     });
 
+    let lastReadSyncAt = 0;
+    let lastMsgCount = -1;
     const unsubMessages = subscribeToRoomMessages(
       roomId,
       (nextMessages) => {
@@ -360,8 +367,14 @@ export function TalkRoomScreen({
         onMessagesChange?.(nextMessages);
         setIsLoadingMessages(false);
         setErrorBanner(null);
-        if (document.visibilityState === 'visible') {
-          const updatedMap = saveRoomReadTimestamp(roomId, Date.now());
+        const now = Date.now();
+        if (
+          document.visibilityState === 'visible' &&
+          (nextMessages.length !== lastMsgCount || now - lastReadSyncAt > 4000)
+        ) {
+          lastReadSyncAt = now;
+          lastMsgCount = nextMessages.length;
+          const updatedMap = saveRoomReadTimestamp(roomId, now);
           onRoomReadUpdated(updatedMap);
         }
       },
@@ -410,6 +423,9 @@ export function TalkRoomScreen({
   }, [onPresenceChange, onRoomMetaChange, onRoomReadUpdated, profile.userId, roomId, roomName, roomType]);
 
   // Live Room Presence Heartbeat (allows Owner to view active participants & u_ codes)
+  const latestProfileForPresenceRef = useRef(profile);
+  latestProfileForPresenceRef.current = profile;
+
   useEffect(() => {
     if (!roomId || !profile.userId) return;
     let disposed = false;
@@ -419,12 +435,12 @@ export function TalkRoomScreen({
       void upsertRoomPresence({
         roomDocId: roomId,
         roomName,
-        profile,
+        profile: latestProfileForPresenceRef.current,
       });
     };
 
     sendHeartbeat();
-    const timer = window.setInterval(sendHeartbeat, 35_000);
+    const timer = window.setInterval(sendHeartbeat, 45_000);
     const onVisChange = () => {
       if (document.visibilityState === 'visible') {
         sendHeartbeat();
@@ -438,7 +454,7 @@ export function TalkRoomScreen({
       document.removeEventListener('visibilitychange', onVisChange);
       void removeRoomPresence(roomId, profile.userId);
     };
-  }, [profile, roomId, roomName]);
+  }, [profile.userId, roomId, roomName]);
 
   // Live 1s countdown ticker & automatic deletion for expiring messages + BAN/slow-mode/image cooldown
   const hasActiveTimers = useMemo(
@@ -873,7 +889,13 @@ export function TalkRoomScreen({
       role: m.senderId === profile.userId ? ('user' as const) : ('assistant' as const),
       text:
         m.text ||
-        (m.type === 'image' ? '[画像]' : m.type === 'sticker' ? '[スタンプ]' : '[音声]'),
+        (m.type === 'image'
+          ? '[画像]'
+          : m.type === 'video'
+            ? '[動画]'
+            : m.type === 'sticker'
+              ? '[スタンプ]'
+              : '[音声]'),
     }));
     setIsGeneratingAiReplies(true);
     try {
@@ -968,7 +990,13 @@ export function TalkRoomScreen({
             role: m.senderId === profile.userId ? ('user' as const) : ('assistant' as const),
             text:
               m.text ||
-              (m.type === 'image' ? '[画像]' : m.type === 'sticker' ? '[スタンプ]' : '[音声]'),
+              (m.type === 'image'
+                ? '[画像]'
+                : m.type === 'video'
+                  ? '[動画]'
+                  : m.type === 'sticker'
+                    ? '[スタンプ]'
+                    : '[音声]'),
           }));
           const aiReplyText = await generateAiChatResponse(textToSend, history);
           await sendTextMessage({
@@ -1048,6 +1076,33 @@ export function TalkRoomScreen({
       showToast(err instanceof Error ? err.message : '画像の送信に失敗しました');
     } finally {
       setIsUploadingImage(false);
+    }
+  };
+
+  const handleSendVideo = async (videoParams: { file?: File; externalMediaUrl?: string }) => {
+    if (!assertCanCompose()) return;
+    setIsUploadingVideo(true);
+    setVideoUploadProgress(0);
+    try {
+      await sendVideoMessage({
+        roomDocId: roomId,
+        roomName,
+        senderProfile: profile,
+        file: videoParams.file,
+        externalMediaUrl: videoParams.externalMediaUrl,
+        onProgress: (pct) => setVideoUploadProgress(pct),
+        replyTo: replyingTo,
+        ttlSeconds: disappearingTtlSec,
+      });
+      setLastSentAtMs(Date.now());
+      setReplyingTo(null);
+      if (preferences.soundEffectsEnabled) playSendPopSound();
+    } catch (err) {
+      console.error(err);
+      showToast(err instanceof Error ? err.message : '動画の送信に失敗しました');
+    } finally {
+      setIsUploadingVideo(false);
+      setVideoUploadProgress(0);
     }
   };
 
@@ -1940,6 +1995,8 @@ export function TalkRoomScreen({
         replyingTo={replyingTo}
         isStickerOpen={isStickerOpen}
         isUploadingImage={isUploadingImage}
+        isUploadingVideo={isUploadingVideo}
+        videoUploadProgress={videoUploadProgress}
         isUploadingVoice={isUploadingVoice}
         disappearingTtlSec={disappearingTtlSec}
         scheduledMessages={roomScheduledMessages}
@@ -1954,6 +2011,7 @@ export function TalkRoomScreen({
         onSendText={handleSendText}
         onSendSticker={handleSendSticker}
         onSendImage={handleSendImage}
+        onSendVideo={handleSendVideo}
         onSendVoice={handleSendVoice}
         onScheduleMessage={async (text, sendAtMs) => {
           await onScheduleMessage(
@@ -1968,6 +2026,7 @@ export function TalkRoomScreen({
         onSendScheduledNow={onSendScheduledNow}
         onCancelScheduled={onCancelScheduled}
         onOpenRoomTools={handleOpenToolsTab}
+        onOpenUtilitySuite={onOpenUtilitySuite}
         onVoiceError={showToast}
         onTypingChange={(typing) =>
           void setTypingStatus(roomId, profile.userId, profile.nickname, typing)
@@ -2126,6 +2185,7 @@ export function TalkRoomScreen({
         onDownloadTranscript={handleDownloadTranscript}
         onPreviewImage={setPreviewImageMessage}
         onJumpToMessage={handleJumpToMessage}
+        onOpenUtilitySuite={onOpenUtilitySuite}
         onRenameGroup={roomType === 'group' ? handleRenameGroup : undefined}
         onAddGroupMembers={roomType === 'group' ? handleAddGroupMembers : undefined}
       />

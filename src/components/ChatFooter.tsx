@@ -1,10 +1,13 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent, type KeyboardEvent } from 'react';
 import {
   BarChart3,
+  Calculator,
   Clock,
+  Film,
   Flame,
   FolderOpen,
   Image as ImageIcon,
+  Link2,
   Loader2,
   MessageSquareQuote,
   Mic,
@@ -46,6 +49,8 @@ interface ChatFooterProps {
   replyingTo: ReplyRef | null;
   isStickerOpen: boolean;
   isUploadingImage: boolean;
+  isUploadingVideo?: boolean;
+  videoUploadProgress?: number;
   isUploadingVoice: boolean;
   disappearingTtlSec: number;
   scheduledMessages: ScheduledMessage[];
@@ -60,11 +65,13 @@ interface ChatFooterProps {
   onSendText: (text: string) => Promise<void>;
   onSendSticker?: (stickerId: string) => Promise<void>;
   onSendImage: (file: File) => Promise<void>;
+  onSendVideo?: (params: { file?: File; externalMediaUrl?: string }) => Promise<void>;
   onSendVoice: (blob: Blob, durationSec: number) => Promise<void>;
   onScheduleMessage: (text: string, sendAtMs: number) => Promise<void>;
   onSendScheduledNow: (item: ScheduledMessage) => Promise<void>;
   onCancelScheduled: (id: string) => Promise<void>;
   onOpenRoomTools: (tab: RoomToolsTab) => void;
+  onOpenUtilitySuite?: () => void;
   onVoiceError: (message: string) => void;
   onTypingChange?: (isTyping: boolean) => void;
   onInputFocus?: () => void;
@@ -83,6 +90,8 @@ export function ChatFooter({
   replyingTo,
   isStickerOpen,
   isUploadingImage,
+  isUploadingVideo = false,
+  videoUploadProgress = 0,
   isUploadingVoice,
   disappearingTtlSec,
   scheduledMessages,
@@ -97,11 +106,13 @@ export function ChatFooter({
   onSendText,
   onSendSticker,
   onSendImage,
+  onSendVideo,
   onSendVoice,
   onScheduleMessage,
   onSendScheduledNow,
   onCancelScheduled,
   onOpenRoomTools,
+  onOpenUtilitySuite,
   onVoiceError,
   onTypingChange,
   onInputFocus,
@@ -117,6 +128,8 @@ export function ChatFooter({
   const [isTtlMenuOpen, setIsTtlMenuOpen] = useState(false);
   const [isScheduleOpen, setIsScheduleOpen] = useState(false);
   const [isScheduledListOpen, setIsScheduledListOpen] = useState(false);
+  const [isKukuVideoUrlOpen, setIsKukuVideoUrlOpen] = useState(false);
+  const [kukuVideoUrlInput, setKukuVideoUrlInput] = useState('');
   const [scheduleDatetime, setScheduleDatetime] = useState(() =>
     toDatetimeLocalValue(Date.now() + 5 * 60 * 1000)
   );
@@ -131,6 +144,7 @@ export function ChatFooter({
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const videoInputRef = useRef<HTMLInputElement | null>(null);
   const typingTimeoutRef = useRef<number | null>(null);
   const sendLongPressRef = useRef<number | null>(null);
 
@@ -198,6 +212,7 @@ export function ChatFooter({
     setIsQuickPhrasesOpen(false);
     setIsTtlMenuOpen(false);
     setIsScheduleOpen(false);
+    setIsKukuVideoUrlOpen(false);
   };
 
   const submitMessage = async () => {
@@ -241,6 +256,13 @@ export function ChatFooter({
     e.target.value = '';
     if (!file) return;
     await onSendImage(file);
+  };
+
+  const handleVideoFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !onSendVideo) return;
+    await onSendVideo({ file });
   };
 
   const stopVoiceTracks = () => {
@@ -794,6 +816,67 @@ export function ChatFooter({
         </div>
       )}
 
+      {/* d.kuku.lu External Video URL Sub-Panel */}
+      {isKukuVideoUrlOpen && onSendVideo && (
+        <div
+          role="region"
+          aria-label="d.kuku.lu動画URL送信"
+          className="px-3 py-2.5 bg-[#F8FAFC] border-b border-slate-200 space-y-2"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-bold text-slate-700 flex items-center gap-1.5">
+              <Film className="w-3.5 h-3.5 text-[#06C755]" aria-hidden="true" />
+              <span>d.kuku.lu の動画URLを直接送信</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setIsKukuVideoUrlOpen(false)}
+              className="text-xs text-slate-500 hover:text-slate-800 cursor-pointer"
+            >
+              閉じる
+            </button>
+          </div>
+          <div className="flex gap-2">
+            <input
+              type="url"
+              value={kukuVideoUrlInput}
+              onChange={(e) => setKukuVideoUrlInput(e.target.value)}
+              placeholder="https://d.kuku.lu/..."
+              className="flex-1 min-w-0 min-h-[36px] rounded-xl border border-slate-300 bg-white px-3 text-xs text-slate-900 focus:border-[#06C755] focus:outline-none"
+            />
+            <button
+              type="button"
+              disabled={isUploadingVideo || !kukuVideoUrlInput.trim()}
+              onClick={() => {
+                const targetUrl = kukuVideoUrlInput.trim();
+                setIsKukuVideoUrlOpen(false);
+                setKukuVideoUrlInput('');
+                void onSendVideo({ externalMediaUrl: targetUrl });
+              }}
+              className="min-h-[36px] px-3.5 rounded-xl bg-[#06C755] hover:bg-[#05b34c] disabled:opacity-45 text-white text-xs font-bold cursor-pointer shrink-0"
+            >
+              送信
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Video Upload Progress Strip */}
+      {isUploadingVideo && (
+        <div className="px-3 py-1.5 bg-emerald-50 border-b border-emerald-200 space-y-1">
+          <div className="flex items-center justify-between text-[11px] font-bold text-[#059642]">
+            <span>d.kuku.lu へ動画をアップロード中...</span>
+            <span className="tabular-nums">{videoUploadProgress}%</span>
+          </div>
+          <div className="h-1.5 rounded-full bg-emerald-200 overflow-hidden">
+            <div
+              className="h-full bg-[#06C755] transition-all duration-150"
+              style={{ width: `${Math.max(4, videoUploadProgress)}%` }}
+            />
+          </div>
+        </div>
+      )}
+
       {/* LINE-style "+" Convenience Tools Tray */}
       {isPlusTrayOpen && (
         <div
@@ -801,7 +884,7 @@ export function ChatFooter({
           aria-label="便利ツールメニュー"
           className="px-3 py-3 bg-[#F8FAFC] border-b border-slate-200"
         >
-          <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
+          <div className="grid grid-cols-4 gap-2">
             <button
               type="button"
               onClick={() => {
@@ -874,6 +957,34 @@ export function ChatFooter({
               <FolderOpen className="w-5 h-5 text-purple-600" aria-hidden="true" />
               <span className="text-[11px] font-semibold text-slate-700">壁紙・管理</span>
             </button>
+
+            {onSendVideo && (
+              <button
+                type="button"
+                onClick={() => {
+                  closeAllSubPanels();
+                  setIsKukuVideoUrlOpen(true);
+                }}
+                className="flex flex-col items-center gap-1 p-2 rounded-2xl bg-white border border-slate-200 hover:border-[#06C755] hover:bg-[#06C755]/5 transition-colors cursor-pointer"
+              >
+                <Link2 className="w-5 h-5 text-indigo-600" aria-hidden="true" />
+                <span className="text-[11px] font-semibold text-slate-700">動画URL</span>
+              </button>
+            )}
+
+            {onOpenUtilitySuite && (
+              <button
+                type="button"
+                onClick={() => {
+                  closeAllSubPanels();
+                  onOpenUtilitySuite();
+                }}
+                className="flex flex-col items-center gap-1 p-2 rounded-2xl bg-white border border-slate-200 hover:border-[#06C755] hover:bg-[#06C755]/5 transition-colors cursor-pointer"
+              >
+                <Calculator className="w-5 h-5 text-teal-600" aria-hidden="true" />
+                <span className="text-[11px] font-semibold text-slate-700">便利ツール</span>
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -999,6 +1110,15 @@ export function ChatFooter({
             className="hidden"
             aria-hidden="true"
           />
+          <input
+            ref={videoInputRef}
+            type="file"
+            accept="video/mp4,video/quicktime,video/webm,video/*"
+            onChange={(e) => void handleVideoFileChange(e)}
+            className="hidden"
+            aria-hidden="true"
+            data-testid="chat-video-file-input"
+          />
 
           <button
             type="button"
@@ -1010,7 +1130,7 @@ export function ChatFooter({
             }}
             aria-label="便利ツールを開く"
             aria-expanded={isPlusTrayOpen}
-            title="定型文・投票・ノート・タイマー・壁紙"
+            title="定型文・投票・ノート・タイマー・動画URL・便利ツール"
             className={`min-w-[36px] min-h-[40px] rounded-full flex items-center justify-center transition-all cursor-pointer shrink-0 disabled:opacity-40 ${
               isPlusTrayOpen
                 ? 'bg-[#06C755] text-white rotate-45'
@@ -1025,7 +1145,7 @@ export function ChatFooter({
             onClick={() => fileInputRef.current?.click()}
             disabled={isUploadingImage || isComposerLocked || slowModeRemainingSec > 0}
             aria-label="画像を選択して送信"
-            className="min-w-[36px] min-h-[40px] rounded-full flex items-center justify-center text-slate-600 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-40 transition-colors cursor-pointer shrink-0"
+            className="min-w-[34px] min-h-[40px] rounded-full flex items-center justify-center text-slate-600 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-40 transition-colors cursor-pointer shrink-0"
           >
             {isUploadingImage ? (
               <Loader2 className="w-5 h-5 animate-spin text-[#06C755]" aria-hidden="true" />
@@ -1033,6 +1153,24 @@ export function ChatFooter({
               <ImageIcon className="w-5 h-5" aria-hidden="true" />
             )}
           </button>
+
+          {onSendVideo && (
+            <button
+              type="button"
+              onClick={() => videoInputRef.current?.click()}
+              disabled={isUploadingVideo || isComposerLocked || slowModeRemainingSec > 0}
+              aria-label="動画を選択して送信"
+              title="動画送信（d.kuku.lu連携）"
+              data-testid="chat-video-upload-btn"
+              className="min-w-[34px] min-h-[40px] rounded-full flex items-center justify-center text-slate-600 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-40 transition-colors cursor-pointer shrink-0"
+            >
+              {isUploadingVideo ? (
+                <Loader2 className="w-5 h-5 animate-spin text-[#06C755]" aria-hidden="true" />
+              ) : (
+                <Film className="w-5 h-5" aria-hidden="true" />
+              )}
+            </button>
+          )}
 
           <button
             type="button"
@@ -1075,10 +1213,10 @@ export function ChatFooter({
                 disabledReason
                   ? disabledReason
                   : slowModeRemainingSec > 0
-                    ? `低速モード中（あと ${slowModeRemainingSec}秒）`
+                    ? `低速モード (${slowModeRemainingSec}秒)`
                     : enterToSend
-                      ? 'メッセージを入力（/ でコマンド・@ でメンション）'
-                      : 'メッセージを入力（Ctrl+Enterで送信）'
+                      ? 'メッセージを入力'
+                      : 'メッセージを入力 (Ctrl+Enter)'
               }
               aria-label="メッセージを入力"
               className="w-full min-h-[40px] max-h-[120px] resize-none rounded-[20px] bg-[#F1F3F6] px-3.5 py-2 text-[16px] md:text-[15px] leading-[1.4] text-slate-900 placeholder:text-[13px] placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#06C755]/30 focus:bg-white border border-transparent focus:border-[#06C755]/50 transition-colors block disabled:opacity-60"

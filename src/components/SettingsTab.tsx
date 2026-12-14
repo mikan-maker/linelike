@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'r
 import {
   Bell,
   BellRing,
+  Calculator,
   Camera,
   Check,
   Copy,
@@ -84,6 +85,7 @@ interface SettingsTabProps {
   onRevokeVip: () => void | Promise<void>;
   onUpdateVipPrefs: (next: VipPreferences) => void;
   onTriggerTestInAppBanner?: () => void;
+  onOpenUtilitySuite?: () => void;
   unreadTalkCount?: number;
 }
 
@@ -106,6 +108,7 @@ export function SettingsTab({
   onRevokeVip,
   onUpdateVipPrefs,
   onTriggerTestInAppBanner,
+  onOpenUtilitySuite,
   unreadTalkCount = 0,
 }: SettingsTabProps) {
   const [nickname, setNickname] = useState(profile.nickname);
@@ -585,6 +588,30 @@ export function SettingsTab({
             </button>
           </form>
         </section>
+
+        {onOpenUtilitySuite && (
+          <section className="pt-4 border-t border-slate-100">
+            <button
+              type="button"
+              onClick={onOpenUtilitySuite}
+              data-testid="settings-open-utility-suite-btn"
+              className="w-full rounded-2xl bg-gradient-to-r from-slate-900 to-teal-900 hover:opacity-95 text-white px-4 py-3 flex items-center justify-between gap-3 cursor-pointer shadow-sm"
+            >
+              <div className="flex items-center gap-3 min-w-0 text-left">
+                <div className="w-9 h-9 rounded-xl bg-[#06C755]/25 border border-[#06C755]/40 text-[#8DE055] flex items-center justify-center shrink-0">
+                  <Calculator className="w-4 h-4" aria-hidden="true" />
+                </div>
+                <div className="min-w-0">
+                  <p className="text-xs font-extrabold truncate">便利ツールスイートを開く</p>
+                  <p className="text-[11px] text-white/75 truncate">
+                    割り勘・QRコード生成・チーム分け・予定カウントダウン・文字数
+                  </p>
+                </div>
+              </div>
+              <span className="text-[11px] font-bold text-[#8DE055] shrink-0">開く</span>
+            </button>
+          </section>
+        )}
 
         {/* Stealth Mode Preference */}
         <section className="pt-4 border-t border-slate-100">

@@ -4,6 +4,9 @@ import { createHash } from 'node:crypto';
 import {
   AI_SYSTEM_PROMPT,
   aggregateReactions,
+  analyzeTextMetrics,
+  APP_CHANGELOG,
+  APP_VERSION,
   appendNotificationHistoryItem,
   buildInviteShareUrl,
   buildPuterChatMessages,
@@ -15,9 +18,11 @@ import {
   CHAT_WALLPAPERS,
   collectDiscoveredUsers,
   computeBanUntilMs,
+  computeEventCountdown,
   computePollResults,
   computeRoomStats,
   computeServerLoadLevel,
+  computeServerQuotaSummary,
   computeTotalUnreadCount,
   countUnreadMessagesInRoom,
   CURRENT_OWNER_EPOCH,
@@ -59,11 +64,14 @@ import {
   groupActiveVoomStoriesByAuthor,
   isEffectiveOwner,
   isKeepMemoRoom,
+  isLikelyTestUserName,
+  isLikelyTestVoomCaption,
   isMessageBookmarked,
   isMessageEdited,
   isMessageExpired,
   isRoomUnread,
   isUserBanActive,
+  isVoomPostExpired,
   isVoomStoryActive,
   loadBookmarkedMessages,
   loadChatPreferences,
@@ -83,7 +91,9 @@ import {
   shouldTriggerInAppNotification,
   SLASH_COMMAND_HINTS,
   sortRoomsWithPinned,
+  SPARK_QUOTA_BYTES,
   spinRouletteChoice,
+  splitMembersIntoTeams,
   splitTextByHighlight,
   splitTextWithUrls,
   STATUS_MESSAGE_PRESETS,
@@ -1210,21 +1220,23 @@ test('global linelike directory, VIP immutability/filters, rich text, slash comm
   assert.deepEqual(spinRouletteChoice(['A', 'B', 'C'], () => 0.4), { winner: 'B', index: 1, total: 3 });
   assert.equal(spinRouletteChoice(['単独']), null);
 
-  // Room stats
+  // Room stats (including video)
   const stats = computeRoomStats([
     { senderId: 'u1', senderName: '太郎', type: 'text', reactions: { u2: '👍', u3: '❤️' } },
     { senderId: 'u1', senderName: '太郎', type: 'image', reactions: {} },
+    { senderId: 'u2', senderName: '花子', type: 'video', reactions: {} },
     { senderId: 'u2', senderName: '花子', type: 'sticker', reactions: { u1: '🎉' } },
     { senderId: 'u2', senderName: '花子', type: 'voice', reactions: {} },
   ]);
-  assert.equal(stats.totalMessages, 4);
+  assert.equal(stats.totalMessages, 5);
   assert.equal(stats.textCount, 1);
   assert.equal(stats.imageCount, 1);
+  assert.equal(stats.videoCount, 1);
   assert.equal(stats.stickerCount, 1);
   assert.equal(stats.voiceCount, 1);
   assert.equal(stats.reactionCount, 3);
   assert.equal(stats.activeSendersCount, 2);
-  assert.equal(stats.topSpeakers[0].count, 2);
+  assert.equal(stats.topSpeakers[0].count, 3);
 });
 
 test('Friend requests, Image-Only VOOM, Owner Server Status + Classic Text Dump, Split Bill, and VOOM/Games notifications', () => {
@@ -1333,14 +1345,18 @@ test('Friend requests, Image-Only VOOM, Owner Server Status + Classic Text Dump,
     ],
     {
       sampledAtMs: now,
+      elapsedMs: 142,
       counts,
       estimatedTotalBytes: 4096,
+      remainingBytes: SPARK_QUOTA_BYTES - 4096,
+      remainingPercent: 99.99,
       loadLevel: 'healthy',
     }
   );
   assert.equal(classicDump.includes('LINELIKE SERVER AUDIT (CLASSIC TEXT VIEW)'), true);
   assert.equal(classicDump.includes('voomPosts/voom_1'), true);
   assert.equal(classicDump.includes('STATUS: HEALTHY'), true);
+  assert.equal(classicDump.includes('TIME: 142ms'), true);
 
   // Split bill calculator
   assert.deepEqual(calculateSplitBill({ totalYen: 10000, peopleCount: 3, rounding: 'ceil_100' }), {
@@ -1387,6 +1403,79 @@ test('Friend requests, Image-Only VOOM, Owner Server Status + Classic Text Dump,
     }),
     true
   );
+});
+
+test('V.5.0.0: Video preview, VOOM story expiry, Spark quota, test-account detection, and utilities', () => {
+  assert.equal(APP_VERSION, 'V.5.0.0');
+  assert.ok(APP_CHANGELOG.length >= 5);
+  assert.equal(APP_CHANGELOG[0].version, APP_VERSION);
+
+  assert.equal(getMessagePreviewText({ type: 'video', text: '', stickerId: '' }), '動画を送信しました');
+
+  const now = 1_750_000_000_000;
+  assert.equal(
+    isVoomStoryActive({ kind: 'story', expiresAtMs: now + 60_000, imageUrl: '', videoUrl: 'https://filenowsv.com/files/v.mp4' }, now),
+    true
+  );
+  assert.equal(
+    isVoomPostExpired({ kind: 'story', expiresAtMs: now - 1 }, now),
+    true
+  );
+  assert.equal(
+    isVoomPostExpired({ kind: 'landscape', expiresAtMs: 0 }, now),
+    false
+  );
+
+  // Server Spark 1.00 GiB quota calculation
+  const quota = computeServerQuotaSummary(
+    1024 * 1024,
+    {
+      users: 10,
+      voomPosts: 5,
+      customStickers: 2,
+      friendRequests: 0,
+      bans: 0,
+      rooms: 3,
+      sampledMessages: 20,
+    },
+    { users: 5, voomPosts: 5, customStickers: 2 }
+  );
+  assert.equal(quota.quotaBytes, SPARK_QUOTA_BYTES);
+  assert.equal(quota.estimatedDatabaseBytes, 1024 * 1024 + 5 * 1200);
+  assert.equal(quota.remainingBytes, SPARK_QUOTA_BYTES - quota.estimatedDatabaseBytes);
+  assert.ok(quota.remainingPercent > 99 && quota.remainingPercent <= 100);
+
+  // Test user / test VOOM detection
+  assert.equal(isLikelyTestUserName('テスト'), true);
+  assert.equal(isLikelyTestUserName('テスト太郎'), true);
+  assert.equal(isLikelyTestUserName('Playwright検証'), true);
+  assert.equal(isLikelyTestUserName('スタンプ検証'), true);
+  assert.equal(isLikelyTestUserName('みかんテスト(ほぼほぼ使い捨て)'), true);
+  assert.equal(isLikelyTestUserName('VerifyTemp5'), true);
+  assert.equal(isLikelyTestUserName('みかん'), false);
+  assert.equal(isLikelyTestUserName('普通のユーザー'), false);
+  assert.equal(isLikelyTestVoomCaption('PlaywrightからテストVOOM投稿です！'), true);
+  assert.equal(isLikelyTestVoomCaption('今日のごはん美味しい'), false);
+
+  // Team splitter
+  const teams = splitMembersIntoTeams(['A', 'B', 'C', 'D', 'E', 'A'], 2, () => 0.1);
+  assert.equal(teams.length, 2);
+  assert.equal(teams[0].members.length + teams[1].members.length, 5);
+
+  // Event countdown
+  const future = computeEventCountdown(now + (2 * 24 + 3) * 60 * 60 * 1000, now);
+  assert.equal(future.isPast, false);
+  assert.equal(future.days, 2);
+  assert.equal(future.hours, 3);
+  assert.equal(future.label, 'あと 2日 3時間');
+
+  // Text metrics
+  const metrics = analyzeTextMetrics('あいう\nABC');
+  assert.equal(metrics.chars, 7);
+  assert.equal(metrics.charsNoSpaces, 6);
+  assert.equal(metrics.lines, 2);
+  assert.equal(metrics.words, 2);
+  assert.equal(metrics.utf8Bytes, 3 * 3 + 1 + 3);
 });
 
 
