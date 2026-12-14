@@ -1,4 +1,5 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import supabaseAppletConfig from '../supabase-applet-config.json';
 
 type EnvRecord = Record<string, string | undefined>;
 
@@ -11,12 +12,18 @@ function readEnv(): EnvRecord {
 }
 
 const env = readEnv();
-const rawUrl = (env.VITE_SUPABASE_URL || env.NEXT_PUBLIC_SUPABASE_URL || '').trim();
+const rawUrl = (
+  env.VITE_SUPABASE_URL ||
+  env.NEXT_PUBLIC_SUPABASE_URL ||
+  supabaseAppletConfig.supabaseUrl ||
+  ''
+).trim();
 const rawKey = (
   env.VITE_SUPABASE_PUBLISHABLE_KEY ||
   env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
   env.VITE_SUPABASE_ANON_KEY ||
   env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+  supabaseAppletConfig.supabasePublishableKey ||
   ''
 ).trim();
 
