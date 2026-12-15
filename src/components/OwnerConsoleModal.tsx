@@ -4,6 +4,7 @@ import {
   Check,
   CheckSquare,
   Clock,
+  CloudDownload,
   Copy,
   Crown,
   Database,
@@ -75,6 +76,7 @@ import {
   unbanUserAccount,
   unsendMessage,
 } from '../services/chatService';
+import { migrateLegacyFirebaseToSupabase } from '../services/firebaseMigrationService';
 import { Avatar } from './Avatar';
 import { OwnerBadgeChip, OwnerName } from './OwnerBadge';
 
@@ -168,6 +170,8 @@ export function OwnerConsoleModal({
   const [banReason, setBanReason] = useState('');
   const [isSubmittingBan, setIsSubmittingBan] = useState(false);
   const [unbanningId, setUnbanningId] = useState<string | null>(null);
+  const [isMigratingFirebase, setIsMigratingFirebase] = useState(false);
+  const [migrationBanner, setMigrationBanner] = useState<string | null>(null);
 
   const [titleDraft, setTitleDraft] = useState(ownerPrefs.ownerTitle || DEFAULT_OWNER_TITLE);
   const [consoleToast, setConsoleToast] = useState<string | null>(null);
@@ -1755,7 +1759,32 @@ export function OwnerConsoleModal({
                       </span>
                     )}
                   </div>
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <button
+                      type="button"
+                      disabled={isMigratingFirebase}
+                      data-testid="server-migrate-firebase-btn"
+                      onClick={async () => {
+                        setIsMigratingFirebase(true);
+                        setMigrationBanner('旧Firebaseデータを読み込み中...');
+                        try {
+                          const res = await migrateLegacyFirebaseToSupabase((s) =>
+                            setMigrationBanner(s)
+                          );
+                          setMigrationBanner(res.message);
+                          if (res.ok) {
+                            onUsersChanged?.();
+                            void refreshServerSnapshot();
+                          }
+                        } finally {
+                          setIsMigratingFirebase(false);
+                        }
+                      }}
+                      className="min-h-[34px] px-2.5 rounded-xl bg-sky-50 hover:bg-sky-100 border border-sky-200 disabled:opacity-50 text-sky-700 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                    >
+                      <CloudDownload className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>{isMigratingFirebase ? '移行中...' : '旧データ復元'}</span>
+                    </button>
                     <button
                       type="button"
                       disabled={isPurgingTests}
@@ -1780,6 +1809,12 @@ export function OwnerConsoleModal({
                     </button>
                   </div>
                 </div>
+
+                {migrationBanner && (
+                  <p className="text-[11px] leading-relaxed font-medium text-sky-900 bg-sky-50 border border-sky-200 rounded-xl px-3 py-2">
+                    {migrationBanner}
+                  </p>
+                )}
 
                 {serverError && (
                   <p className="text-xs text-red-600 font-medium">{serverError}</p>

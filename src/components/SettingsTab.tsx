@@ -5,6 +5,7 @@ import {
   Calculator,
   Camera,
   Check,
+  CloudDownload,
   Copy,
   CornerDownLeft,
   Crown,
@@ -31,6 +32,7 @@ import {
   saveUserPushSubscription,
   syncUserProfileToCloud,
 } from '../services/chatService';
+import { migrateLegacyFirebaseToSupabase } from '../services/firebaseMigrationService';
 import {
   DEFAULT_OWNER_TITLE,
   loadRecentAccounts,
@@ -127,6 +129,8 @@ export function SettingsTab({
 
   const [copiedId, setCopiedId] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [isMigratingFirebase, setIsMigratingFirebase] = useState(false);
+  const [migrationStatus, setMigrationStatus] = useState<string | null>(null);
   const [notifPermission, setNotifPermission] = useState<BrowserNotificationPermission>(() =>
     getNotificationPermissionState()
   );
@@ -1617,6 +1621,48 @@ export function SettingsTab({
               </form>
             </div>
           )}
+        </section>
+
+        {/* Legacy Firebase -> Supabase Restore */}
+        <section className="space-y-2 pb-4">
+          <h3 className="text-xs font-bold text-slate-500 uppercase tracking-wider px-1">
+            旧Firebaseデータの引き継ぎ
+          </h3>
+          <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs p-4 space-y-2.5">
+            <p className="text-xs text-slate-600 leading-relaxed">
+              移行前の過去チャット・グループ・友達・登録ユーザーは旧Firebaseサーバーに残っています。下のボタンでSupabaseへコピー復元できます。
+            </p>
+            <button
+              type="button"
+              disabled={isMigratingFirebase}
+              data-testid="settings-migrate-firebase-btn"
+              onClick={async () => {
+                setIsMigratingFirebase(true);
+                setMigrationStatus('旧Firebaseへ接続中...');
+                try {
+                  const res = await migrateLegacyFirebaseToSupabase((step) => {
+                    setMigrationStatus(step);
+                  });
+                  setMigrationStatus(res.message);
+                } finally {
+                  setIsMigratingFirebase(false);
+                }
+              }}
+              className="w-full min-h-[40px] px-4 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-bold flex items-center justify-center gap-2 cursor-pointer transition-colors"
+            >
+              <CloudDownload className="w-4 h-4" aria-hidden="true" />
+              <span>
+                {isMigratingFirebase
+                  ? '復元中...'
+                  : '旧Firebaseからチャット・ユーザーを復元'}
+              </span>
+            </button>
+            {migrationStatus && (
+              <p className="text-[11px] leading-relaxed font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2">
+                {migrationStatus}
+              </p>
+            )}
+          </div>
         </section>
       </div>
 

@@ -3,6 +3,7 @@ import {
   requireSupabase,
   throwSupabaseError,
 } from '../supabase';
+import { inferRoomTypeFromDocId } from './firestoreRestMapper';
 import {
   AI_FRIEND_USER_ID,
   computeServerLoadLevel,
@@ -620,7 +621,8 @@ export function ensureRoomExists(
   type: 'passphrase' | 'dm' | 'group' = 'passphrase',
   memberIds: string[] = []
 ): Promise<void> {
-  const sig = `${type}:${memberIds.slice().sort().join(',')}`;
+  const effectiveType = inferRoomTypeFromDocId(roomDocId, type);
+  const sig = `${effectiveType}:${memberIds.slice().sort().join(',')}`;
   const cached = ensuredRoomSignatureCache.get(roomDocId);
   if (cached && cached.sig === sig && Date.now() - cached.atMs < 5 * 60_000) {
     return Promise.resolve();
@@ -635,7 +637,7 @@ export function ensureRoomExists(
     const client = requireSupabase();
     const { data: snap, error: getErr } = await client
       .from('rooms')
-      .select('room_id, type, member_ids')
+      .select('room_id, type, name, member_ids, last_message_text, last_message_at_ms, last_sender_id')
       .eq('room_id', roomDocId)
       .maybeSingle();
     if (getErr) throwSupabaseError(getErr, 'ルーム確認');
@@ -645,15 +647,21 @@ export function ensureRoomExists(
       [],
       memberIds,
       isValidEntityId,
-      type === 'passphrase' ? [AI_FRIEND_USER_ID] : []
+      effectiveType === 'passphrase' ? [AI_FRIEND_USER_ID] : []
     );
     const nowMs = Date.now();
+
+    let resolvedMemberIds = initialMembers;
+    let resolvedName = cleanName;
+    let resolvedLastText: string | undefined;
+    let resolvedLastAtMs: number | undefined;
+    let resolvedLastSender: string | undefined;
 
     if (!snap) {
       const { error: insErr } = await client.from('rooms').upsert(
         {
           room_id: roomDocId,
-          type,
+          type: effectiveType,
           name: cleanName,
           member_ids: initialMembers,
           last_message_text: '',
@@ -668,9 +676,8 @@ export function ensureRoomExists(
         { onConflict: 'room_id' }
       );
       if (insErr) throwSupabaseError(insErr, 'ルーム作成');
-    } else if (memberIds.length > 0) {
-      const existingType =
-        snap.type === 'dm' || snap.type === 'group' ? snap.type : 'passphrase';
+    } else {
+      const existingType = inferRoomTypeFromDocId(roomDocId, snap.type);
       const existingMembers = Array.isArray(snap.member_ids)
         ? snap.member_ids.filter((v): v is string => typeof v === 'string')
         : [];
@@ -680,25 +687,48 @@ export function ensureRoomExists(
         isValidEntityId,
         existingType === 'passphrase' ? [AI_FRIEND_USER_ID] : []
       );
-      if (changed && (existingType === 'passphrase' || existingMembers.length < 2)) {
+      resolvedMemberIds = nextMemberIds;
+      resolvedName =
+        typeof snap.name === 'string' && snap.name.trim() ? snap.name.trim() : cleanName;
+      resolvedLastText =
+        typeof snap.last_message_text === 'string' && snap.last_message_text
+          ? snap.last_message_text
+          : undefined;
+      resolvedLastAtMs =
+        Number(snap.last_message_at_ms ?? 0) > 0 ? Number(snap.last_message_at_ms) : undefined;
+      resolvedLastSender =
+        typeof snap.last_sender_id === 'string' && snap.last_sender_id
+          ? snap.last_sender_id
+          : undefined;
+
+      const needsTypeRepair = snap.type !== existingType;
+      if (needsTypeRepair || (changed && (existingType === 'passphrase' || existingMembers.length < 2 || existingType === 'group'))) {
         await client
           .from('rooms')
           .update({
-            member_ids: nextMemberIds,
+            ...(needsTypeRepair ? { type: existingType } : {}),
+            ...(changed ? { member_ids: nextMemberIds } : {}),
             updated_at_ms: nowMs,
           })
           .eq('room_id', roomDocId);
       }
     }
 
-    if (type === 'dm' || type === 'group') {
+    if (effectiveType === 'dm' || effectiveType === 'group') {
+      const targets = Array.from(new Set([...resolvedMemberIds, ...memberIds].filter(Boolean))).slice(
+        0,
+        30
+      );
       await Promise.all(
-        initialMembers.slice(0, 30).map((memberId) =>
+        targets.map((memberId) =>
           upsertUserRoomEntry(memberId, {
             roomId: roomDocId,
-            type,
-            name: cleanName,
-            memberIds: initialMembers,
+            type: effectiveType,
+            name: resolvedName,
+            memberIds: resolvedMemberIds,
+            ...(resolvedLastText !== undefined ? { lastMessageText: resolvedLastText } : {}),
+            ...(resolvedLastAtMs !== undefined ? { lastMessageAtMs: resolvedLastAtMs } : {}),
+            ...(resolvedLastSender !== undefined ? { lastSenderId: resolvedLastSender } : {}),
           })
         )
       );
@@ -874,12 +904,16 @@ async function updateRoomLastMessage(
       .maybeSingle();
 
     if (!roomRow) return;
-    if ((roomRow.type === 'dm' || roomRow.type === 'group') && Array.isArray(roomRow.member_ids)) {
-      const members = roomRow.member_ids
-        .filter((v): v is string => typeof v === 'string')
-        .slice(0, 30);
+    const effectiveType = inferRoomTypeFromDocId(roomDocId, roomRow.type);
+    if (effectiveType === 'dm' || effectiveType === 'group') {
+      const rawMembers = Array.isArray(roomRow.member_ids)
+        ? roomRow.member_ids.filter((v): v is string => typeof v === 'string')
+        : [];
+      const members = Array.from(
+        new Set([...rawMembers, ...(lastSenderId && lastSenderId !== AI_FRIEND_USER_ID ? [lastSenderId] : [])])
+      ).slice(0, 30);
       const fallbackName =
-        roomRow.type === 'dm'
+        effectiveType === 'dm'
           ? lastSenderName || 'トーク'
           : typeof roomRow.name === 'string'
             ? roomRow.name
@@ -888,7 +922,7 @@ async function updateRoomLastMessage(
         members.map((memberId) =>
           upsertUserRoomEntry(memberId, {
             roomId: roomDocId,
-            type: roomRow.type,
+            type: effectiveType,
             name: fallbackName,
             memberIds: members,
             lastMessageText: cleanPreview,
@@ -977,7 +1011,7 @@ export async function sendTextMessage(params: {
   await ensureRoomExists(
     roomDocId,
     roomName,
-    'passphrase',
+    inferRoomTypeFromDocId(roomDocId),
     senderProfile.userId !== AI_FRIEND_USER_ID ? [senderProfile.userId] : []
   );
 
@@ -1042,7 +1076,7 @@ export async function sendOwnerAnnouncement(params: {
   await ensureRoomExists(
     roomDocId,
     roomName,
-    'passphrase',
+    inferRoomTypeFromDocId(roomDocId),
     senderProfile.userId !== AI_FRIEND_USER_ID ? [senderProfile.userId] : []
   );
 
@@ -1121,7 +1155,7 @@ export async function sendStickerMessage(params: {
   await ensureRoomExists(
     roomDocId,
     roomName,
-    'passphrase',
+    inferRoomTypeFromDocId(roomDocId),
     senderProfile.userId !== AI_FRIEND_USER_ID ? [senderProfile.userId] : []
   );
 
@@ -1373,7 +1407,7 @@ export async function sendImageMessage(params: {
   await ensureRoomExists(
     roomDocId,
     roomName,
-    'passphrase',
+    inferRoomTypeFromDocId(roomDocId),
     senderProfile.userId !== AI_FRIEND_USER_ID ? [senderProfile.userId] : []
   );
 
@@ -1462,7 +1496,7 @@ export async function sendVideoMessage(params: {
   await ensureRoomExists(
     roomDocId,
     roomName,
-    'passphrase',
+    inferRoomTypeFromDocId(roomDocId),
     senderProfile.userId !== AI_FRIEND_USER_ID ? [senderProfile.userId] : []
   );
 
@@ -1535,7 +1569,7 @@ export async function sendVoiceMessage(params: {
   await ensureRoomExists(
     roomDocId,
     roomName,
-    'passphrase',
+    inferRoomTypeFromDocId(roomDocId),
     senderProfile.userId !== AI_FRIEND_USER_ID ? [senderProfile.userId] : []
   );
 
@@ -2522,7 +2556,7 @@ export async function upsertRoomPresence(params: {
     return;
   }
   try {
-    await ensureRoomExists(roomDocId, roomName, 'passphrase', [profile.userId]);
+    await ensureRoomExists(roomDocId, roomName, inferRoomTypeFromDocId(roomDocId), [profile.userId]);
     const client = requireSupabase();
     const ownerFields = buildOwnerProfileFields(profile);
     await client.from('room_presence').upsert(
