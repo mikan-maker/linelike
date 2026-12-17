@@ -39,18 +39,21 @@ import { summarizeRoomMessages } from '../services/aiService';
 import {
   calculateSplitBill,
   CHAT_WALLPAPERS,
+  collectDiscoveredUsers,
   computePollResults,
   computeRoomStats,
   extractUrls,
   formatCallDuration,
   formatChecklistLine,
   formatMessageTime,
+  AI_FRIEND_USER_ID,
   MAX_ROOM_NAME_LENGTH,
   parseChecklistLine,
   parseLinkCardInfo,
   parseVoteIndices,
   spinRouletteChoice,
   type ChatMessage,
+  type ChatUserProfile,
   type ChatWallpaperId,
   type FriendEntry,
   type RoomNote,
@@ -69,6 +72,7 @@ interface RoomToolsDrawerProps {
   roomMemberIds?: string[];
   roomPresence?: RoomPresenceEntry[];
   friends?: FriendEntry[];
+  allUsers?: ChatUserProfile[];
   friendAliases?: Record<string, string>;
   myUserId: string;
   polls: RoomPoll[];
@@ -102,6 +106,7 @@ interface RoomToolsDrawerProps {
   onOpenUtilitySuite?: () => void;
   onRenameGroup?: (newName: string) => Promise<void>;
   onAddGroupMembers?: (newMemberIds: string[]) => Promise<void>;
+  onOpenGroupMembersModal?: () => void;
 }
 
 export function RoomToolsDrawer({
@@ -112,6 +117,7 @@ export function RoomToolsDrawer({
   roomMemberIds = [],
   roomPresence = [],
   friends = [],
+  allUsers = [],
   friendAliases = {},
   myUserId,
   polls,
@@ -136,6 +142,7 @@ export function RoomToolsDrawer({
   onOpenUtilitySuite,
   onRenameGroup,
   onAddGroupMembers,
+  onOpenGroupMembersModal,
 }: RoomToolsDrawerProps) {
   const [activeTab, setActiveTab] = useState<RoomToolsTab>(initialTab);
 
@@ -1198,13 +1205,25 @@ export function RoomToolsDrawer({
                 )}
               </div>
 
-              {roomType === 'group' && (onRenameGroup || onAddGroupMembers) && (
+              {roomType === 'group' && (onRenameGroup || onAddGroupMembers || onOpenGroupMembersModal) && (
                 <div className="bg-white border border-slate-200 rounded-2xl p-3.5 space-y-3">
-                  <div className="flex items-center gap-2">
-                    <Users className="w-4 h-4 text-[#52709E]" aria-hidden="true" />
-                    <h3 className="text-xs font-bold text-slate-800">
-                      グループ管理（メンバー {roomMemberIds.length}人）
-                    </h3>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Users className="w-4 h-4 text-[#52709E]" aria-hidden="true" />
+                      <h3 className="text-xs font-bold text-slate-800">
+                        グループ管理（メンバー {roomMemberIds.length}人）
+                      </h3>
+                    </div>
+                    {onOpenGroupMembersModal && (
+                      <button
+                        type="button"
+                        onClick={onOpenGroupMembersModal}
+                        className="min-h-[30px] px-2.5 rounded-lg bg-[#06C755]/10 hover:bg-[#06C755]/20 text-[#059642] text-[11px] font-bold flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                      >
+                        <UserPlus className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>検索・一覧・退出</span>
+                      </button>
+                    )}
                   </div>
 
                   {onRenameGroup && (
@@ -1238,29 +1257,55 @@ export function RoomToolsDrawer({
                   )}
 
                   {onAddGroupMembers && (() => {
-                    const invitable = friends.filter(
-                      (f) => !roomMemberIds.includes(f.friendId)
+                    const mergedUsers = collectDiscoveredUsers({
+                      selfProfile: {
+                        userId: myUserId,
+                        nickname: '自分',
+                        statusMessage: '',
+                        avatarUrl: '',
+                      },
+                      friends,
+                      rooms: [],
+                      recentAccounts: [],
+                      roomPresence,
+                      allUsers,
+                    });
+                    const invitable = mergedUsers.filter(
+                      (u) =>
+                        u.userId !== myUserId &&
+                        u.userId !== AI_FRIEND_USER_ID &&
+                        !roomMemberIds.includes(u.userId)
                     );
-                    if (invitable.length === 0) return null;
+                    if (invitable.length === 0) {
+                      return onOpenGroupMembersModal ? (
+                        <button
+                          type="button"
+                          onClick={onOpenGroupMembersModal}
+                          className="w-full min-h-[36px] rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 cursor-pointer"
+                        >
+                          u_IDを指定してメンバーを追加する
+                        </button>
+                      ) : null;
+                    }
                     return (
                       <div className="pt-2 border-t border-slate-100 space-y-2">
                         <p className="text-[11px] font-semibold text-slate-600 flex items-center gap-1">
                           <UserPlus className="w-3.5 h-3.5 text-[#06C755]" aria-hidden="true" />
-                          <span>友達をグループに追加</span>
+                          <span>メンバーをグループに追加 ({invitable.length}人)</span>
                         </p>
-                        <div className="flex flex-wrap gap-1.5">
-                          {invitable.map((f) => {
-                            const selected = selectedNewMemberIds.includes(f.friendId);
-                            const label = friendAliases[f.friendId] || f.nickname;
+                        <div className="flex flex-wrap gap-1.5 max-h-36 overflow-y-auto chat-scroll">
+                          {invitable.map((u) => {
+                            const selected = selectedNewMemberIds.includes(u.userId);
+                            const label = friendAliases[u.userId] || u.nickname;
                             return (
                               <button
-                                key={f.friendId}
+                                key={u.userId}
                                 type="button"
                                 onClick={() =>
                                   setSelectedNewMemberIds((prev) =>
-                                    prev.includes(f.friendId)
-                                      ? prev.filter((id) => id !== f.friendId)
-                                      : [...prev, f.friendId]
+                                    prev.includes(u.userId)
+                                      ? prev.filter((id) => id !== u.userId)
+                                      : [...prev, u.userId]
                                   )
                                 }
                                 className={`min-h-[30px] px-2.5 rounded-full text-[11px] font-semibold border cursor-pointer ${

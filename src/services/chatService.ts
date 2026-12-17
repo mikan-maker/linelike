@@ -41,7 +41,12 @@ import {
   togglePollVote,
   toggleReactionMap,
   toggleVoomLikeMap,
+  USER_AUTH_NOTE_ROOM_ID,
+  validateNewLoginPassword,
+  verifyUserLoginPasswordHash,
   VOOM_STORY_TTL_MS,
+  deriveAuthPasswordNoteId,
+  hashUserLoginPassword,
   type ChatMessage,
   type ChatUserProfile,
   type CustomStickerEntry,
@@ -161,6 +166,136 @@ export async function syncUserProfileToCloud(profile: ChatUserProfile): Promise<
   }
 }
 
+async function recoverMissingUserProfile(userId: string): Promise<ChatUserProfile | null> {
+  const cleanId = userId.trim();
+  if (!cleanId || cleanId === AI_FRIEND_USER_ID || !isValidEntityId(cleanId)) return null;
+  const client = requireSupabase();
+
+  const [msgRes, friendRes, voomRes, presRes, reqFromRes, reqToRes] = await Promise.all([
+    client
+      .from('messages')
+      .select('sender_id, sender_name, sender_avatar_url, sender_is_owner, sender_is_vip, sender_owner_style, sender_owner_title, sender_owner_epoch, created_at_ms')
+      .eq('sender_id', cleanId)
+      .order('created_at_ms', { ascending: false })
+      .limit(1),
+    client
+      .from('friends')
+      .select('friend_id, nickname, status_message, avatar_url, is_owner, is_vip, owner_style, owner_title, owner_epoch, added_at_ms')
+      .eq('friend_id', cleanId)
+      .limit(1),
+    client
+      .from('voom_posts')
+      .select('author_id, author_name, author_avatar_url, author_is_owner, author_is_vip, author_owner_style, author_owner_title, author_owner_epoch, created_at_ms')
+      .eq('author_id', cleanId)
+      .order('created_at_ms', { ascending: false })
+      .limit(1),
+    client
+      .from('room_presence')
+      .select('user_id, nickname, avatar_url, is_owner, is_vip, owner_style, owner_title, owner_epoch, last_active_at_ms')
+      .eq('user_id', cleanId)
+      .order('last_active_at_ms', { ascending: false })
+      .limit(1),
+    client
+      .from('friend_requests')
+      .select('from_user_id, from_nickname, from_status_message, from_avatar_url, from_is_owner, from_is_vip, from_owner_style, from_owner_title, created_at_ms')
+      .eq('from_user_id', cleanId)
+      .limit(1),
+    client
+      .from('friend_requests')
+      .select('to_user_id, to_nickname, to_status_message, to_avatar_url, to_is_owner, to_is_vip, to_owner_style, to_owner_title, created_at_ms')
+      .eq('to_user_id', cleanId)
+      .limit(1),
+  ]);
+
+  const msg = (msgRes.data?.[0] as DbRow | undefined) ?? null;
+  const fr = (friendRes.data?.[0] as DbRow | undefined) ?? null;
+  const vm = (voomRes.data?.[0] as DbRow | undefined) ?? null;
+  const pr = (presRes.data?.[0] as DbRow | undefined) ?? null;
+  const rf = (reqFromRes.data?.[0] as DbRow | undefined) ?? null;
+  const rt = (reqToRes.data?.[0] as DbRow | undefined) ?? null;
+
+  let nickname = '';
+  let avatarUrl = '';
+  let statusMessage = '';
+  let isOwner = false;
+  let isVip = false;
+  let ownerStyle = DEFAULT_OWNER_STYLE;
+  let ownerTitle = DEFAULT_OWNER_TITLE;
+  let updatedAtMs = 0;
+
+  if (fr) {
+    nickname = String(fr.nickname ?? '');
+    avatarUrl = String(fr.avatar_url ?? '');
+    statusMessage = String(fr.status_message ?? '');
+    isOwner = isEffectiveOwner(Boolean(fr.is_owner), Number(fr.owner_epoch ?? 0));
+    isVip = Boolean(fr.is_vip);
+    if (isValidOwnerStyle(fr.owner_style)) ownerStyle = fr.owner_style;
+    if (typeof fr.owner_title === 'string' && fr.owner_title) ownerTitle = fr.owner_title;
+    updatedAtMs = Math.max(updatedAtMs, Number(fr.added_at_ms ?? 0) || 0);
+  }
+  if (vm) {
+    if (!nickname) nickname = String(vm.author_name ?? '');
+    if (!avatarUrl) avatarUrl = String(vm.author_avatar_url ?? '');
+    isOwner = isOwner || isEffectiveOwner(Boolean(vm.author_is_owner), Number(vm.author_owner_epoch ?? 0));
+    isVip = isVip || Boolean(vm.author_is_vip);
+    if (isValidOwnerStyle(vm.author_owner_style)) ownerStyle = vm.author_owner_style;
+    updatedAtMs = Math.max(updatedAtMs, Number(vm.created_at_ms ?? 0) || 0);
+  }
+  if (pr) {
+    if (!nickname) nickname = String(pr.nickname ?? '');
+    if (!avatarUrl) avatarUrl = String(pr.avatar_url ?? '');
+    isOwner = isOwner || isEffectiveOwner(Boolean(pr.is_owner), Number(pr.owner_epoch ?? 0));
+    isVip = isVip || Boolean(pr.is_vip);
+    if (isValidOwnerStyle(pr.owner_style)) ownerStyle = pr.owner_style;
+    updatedAtMs = Math.max(updatedAtMs, Number(pr.last_active_at_ms ?? 0) || 0);
+  }
+  if (msg) {
+    if (!nickname) nickname = String(msg.sender_name ?? '');
+    if (!avatarUrl) avatarUrl = String(msg.sender_avatar_url ?? '');
+    isOwner = isOwner || isEffectiveOwner(Boolean(msg.sender_is_owner), Number(msg.sender_owner_epoch ?? 0));
+    isVip = isVip || Boolean(msg.sender_is_vip);
+    if (isValidOwnerStyle(msg.sender_owner_style)) ownerStyle = msg.sender_owner_style;
+    updatedAtMs = Math.max(updatedAtMs, Number(msg.created_at_ms ?? 0) || 0);
+  }
+  if (rf) {
+    if (!nickname) nickname = String(rf.from_nickname ?? '');
+    if (!avatarUrl) avatarUrl = String(rf.from_avatar_url ?? '');
+    if (!statusMessage) statusMessage = String(rf.from_status_message ?? '');
+  }
+  if (rt) {
+    if (!nickname) nickname = String(rt.to_nickname ?? '');
+    if (!avatarUrl) avatarUrl = String(rt.to_avatar_url ?? '');
+    if (!statusMessage) statusMessage = String(rt.to_status_message ?? '');
+  }
+
+  if (!nickname) {
+    const [urRes, roomMemRes] = await Promise.all([
+      client.from('user_rooms').select('owner_id').eq('owner_id', cleanId).limit(1),
+      client.from('rooms').select('room_id').contains('member_ids', [cleanId]).limit(1),
+    ]);
+    if (!urRes.data?.length && !roomMemRes.data?.length) {
+      return null;
+    }
+    nickname = 'メンバー';
+  }
+
+  const recovered: ChatUserProfile = {
+    userId: cleanId,
+    nickname: sanitizeNickname(nickname) || 'ゲスト',
+    statusMessage: sanitizeStatusMessage(statusMessage),
+    avatarUrl: avatarUrl.slice(0, 180000),
+    isOwner,
+    isVip,
+    ownerStyle,
+    ownerTitle,
+    ownerEpoch: isOwner ? CURRENT_OWNER_EPOCH : undefined,
+    updatedAtMs: updatedAtMs || Date.now(),
+  };
+
+  void syncUserProfileToCloud(recovered).catch(() => {});
+  return recovered;
+}
+
 export async function fetchUserProfileById(userId: string): Promise<ChatUserProfile | null> {
   const cleanId = userId.trim();
   if (!cleanId) return null;
@@ -173,18 +308,324 @@ export async function fetchUserProfileById(userId: string): Promise<ChatUserProf
   if (error) {
     throwSupabaseError(error, 'ユーザー取得');
   }
-  if (!data) return null;
-  return mapUserProfileRow(data as DbRow);
+  if (data) return mapUserProfileRow(data as DbRow);
+  return recoverMissingUserProfile(cleanId);
+}
+
+async function readStoredUserPasswordHash(userId: string): Promise<string> {
+  const cleanId = userId.trim();
+  if (!cleanId) return '';
+  const client = requireSupabase();
+  const noteId = deriveAuthPasswordNoteId(cleanId);
+  try {
+    const { data: noteRow } = await client
+      .from('room_notes')
+      .select('body')
+      .eq('room_id', USER_AUTH_NOTE_ROOM_ID)
+      .eq('note_id', noteId)
+      .maybeSingle();
+    const noteHash = typeof noteRow?.body === 'string' ? noteRow.body.trim() : '';
+    if (noteHash) return noteHash;
+  } catch {
+    // Non-fatal
+  }
+
+  try {
+    const { data: userRow } = await client
+      .from('users')
+      .select('*')
+      .eq('user_id', cleanId)
+      .maybeSingle();
+    const colHash =
+      userRow && typeof (userRow as DbRow).password_hash === 'string'
+        ? String((userRow as DbRow).password_hash).trim()
+        : '';
+    return colHash;
+  } catch {
+    return '';
+  }
+}
+
+export async function fetchUserHasLoginPassword(userId: string): Promise<boolean> {
+  const hash = await readStoredUserPasswordHash(userId);
+  return Boolean(hash);
+}
+
+export async function verifyUserLoginCredentials(
+  userId: string,
+  password: string = ''
+): Promise<ChatUserProfile> {
+  const cleanId = userId.trim();
+  if (!cleanId) {
+    throw new Error('アカウントID（u_...）を入力してください');
+  }
+  const profile = await fetchUserProfileById(cleanId);
+  if (!profile) {
+    throw new Error('指定されたアカウントIDが見つかりません');
+  }
+  const storedHash = await readStoredUserPasswordHash(profile.userId);
+  if (storedHash) {
+    if (!password.trim()) {
+      throw new Error('このアカウントにはパスワードが設定されています。パスワードを入力してください');
+    }
+    if (!verifyUserLoginPasswordHash(profile.userId, password, storedHash)) {
+      throw new Error('パスワードが正しくありません');
+    }
+  }
+  return profile;
+}
+
+export async function setUserLoginPassword(params: {
+  userId: string;
+  nickname?: string;
+  currentPassword?: string;
+  newPassword: string;
+}): Promise<{ hasPassword: boolean }> {
+  const cleanId = params.userId.trim();
+  if (!isValidEntityId(cleanId)) {
+    throw new Error('アカウントIDが不正です');
+  }
+  const validationErr = validateNewLoginPassword(params.newPassword);
+  if (validationErr) {
+    throw new Error(validationErr);
+  }
+
+  const existingHash = await readStoredUserPasswordHash(cleanId);
+  if (existingHash && !verifyUserLoginPasswordHash(cleanId, params.currentPassword ?? '', existingHash)) {
+    throw new Error('現在のパスワードが正しくありません');
+  }
+
+  const nextHash = params.newPassword.trim()
+    ? hashUserLoginPassword(cleanId, params.newPassword)
+    : '';
+  const client = requireSupabase();
+  const noteId = deriveAuthPasswordNoteId(cleanId);
+  const nowMs = Date.now();
+
+  if (nextHash) {
+    const { error } = await client.from('room_notes').upsert(
+      {
+        note_id: noteId,
+        room_id: USER_AUTH_NOTE_ROOM_ID,
+        author_id: cleanId,
+        author_name: sanitizeNickname(params.nickname ?? '') || 'auth',
+        title: 'auth_pw',
+        body: nextHash,
+        checklist: [],
+        created_at_ms: nowMs,
+        updated_at_ms: nowMs,
+      },
+      { onConflict: 'note_id' }
+    );
+    if (error) throwSupabaseError(error, 'ログインパスワード保存');
+  } else {
+    const { error } = await client
+      .from('room_notes')
+      .delete()
+      .eq('room_id', USER_AUTH_NOTE_ROOM_ID)
+      .eq('note_id', noteId);
+    if (error) throwSupabaseError(error, 'ログインパスワード解除');
+  }
+
+  try {
+    await client.from('users').update({ password_hash: nextHash }).eq('user_id', cleanId);
+  } catch {
+    // Ignore when users.password_hash column hasn't been added via SQL migration yet
+  }
+
+  return { hasPassword: Boolean(nextHash) };
 }
 
 let cachedRegisteredUsers: { list: ChatUserProfile[]; fetchedAtMs: number } | null = null;
 let inFlightUsersFetch: Promise<ChatUserProfile[]> | null = null;
 
+async function fetchDirectoryWithRecovery(limitCount: number): Promise<ChatUserProfile[]> {
+  const safeLimit = Math.max(10, Math.min(500, limitCount));
+  const client = requireSupabase();
+
+  const safeQuery = async (
+    promise: PromiseLike<{ data: unknown[] | null; error: unknown }>
+  ): Promise<{ data: DbRow[] }> => {
+    try {
+      const res = await promise;
+      if (res.error || !Array.isArray(res.data)) return { data: [] };
+      return { data: res.data as DbRow[] };
+    } catch {
+      return { data: [] };
+    }
+  };
+
+  const [usersRes, msgsRes, voomRes, presRes, reqRes, friendsRes] = await Promise.all([
+    client.from('users').select('*').order('updated_at_ms', { ascending: false }).limit(safeLimit),
+    safeQuery(
+      client
+        .from('messages')
+        .select(
+          'sender_id, sender_name, sender_is_owner, sender_is_vip, sender_owner_style, sender_owner_title, sender_owner_epoch, created_at_ms'
+        )
+        .order('created_at_ms', { ascending: false })
+        .limit(700)
+    ),
+    safeQuery(
+      client
+        .from('voom_posts')
+        .select(
+          'author_id, author_name, author_avatar_url, author_is_owner, author_is_vip, author_owner_style, author_owner_title, author_owner_epoch, created_at_ms'
+        )
+        .order('created_at_ms', { ascending: false })
+        .limit(120)
+    ),
+    safeQuery(
+      client
+        .from('room_presence')
+        .select('user_id, nickname, avatar_url, is_owner, is_vip, owner_style, owner_title, owner_epoch, last_active_at_ms')
+        .order('last_active_at_ms', { ascending: false })
+        .limit(200)
+    ),
+    safeQuery(
+      client
+        .from('friend_requests')
+        .select(
+          'from_user_id, from_nickname, from_status_message, from_avatar_url, from_is_owner, from_is_vip, from_owner_style, from_owner_title, to_user_id, to_nickname, to_status_message, to_avatar_url, to_is_owner, to_is_vip, to_owner_style, to_owner_title, created_at_ms'
+        )
+        .order('created_at_ms', { ascending: false })
+        .limit(150)
+    ),
+    safeQuery(
+      client
+        .from('friends')
+        .select('friend_id, nickname, status_message, is_owner, is_vip, owner_style, owner_title, added_at_ms')
+        .order('added_at_ms', { ascending: false })
+        .limit(250)
+    ),
+  ]);
+
+  if (usersRes.error) throw formatSupabaseError(usersRes.error, 'ユーザー一覧取得');
+
+  const byId = new Map<string, ChatUserProfile>();
+  for (const row of (usersRes.data ?? []) as DbRow[]) {
+    const profile = mapUserProfileRow(row);
+    if (profile.userId && isValidEntityId(profile.userId)) {
+      byId.set(profile.userId, profile);
+    }
+  }
+
+  const mergeFallback = (candidate: {
+    userId: string;
+    nickname: string;
+    avatarUrl?: string;
+    statusMessage?: string;
+    isOwner?: boolean;
+    isVip?: boolean;
+    ownerStyle?: string;
+    ownerTitle?: string;
+    ownerEpoch?: number;
+    updatedAtMs?: number;
+  }) => {
+    const uid = candidate.userId.trim();
+    if (!uid || uid === AI_FRIEND_USER_ID || !isValidEntityId(uid) || byId.has(uid)) return;
+    const cleanName = sanitizeNickname(candidate.nickname);
+    if (!cleanName || isLikelyTestUserName(cleanName)) return;
+    const effectiveOwner = isEffectiveOwner(Boolean(candidate.isOwner), candidate.ownerEpoch);
+    byId.set(uid, {
+      userId: uid,
+      nickname: cleanName,
+      statusMessage: sanitizeStatusMessage(candidate.statusMessage ?? ''),
+      avatarUrl: (candidate.avatarUrl ?? '').slice(0, 180000),
+      isOwner: effectiveOwner,
+      isVip: Boolean(candidate.isVip),
+      ownerStyle: isValidOwnerStyle(candidate.ownerStyle) ? candidate.ownerStyle : DEFAULT_OWNER_STYLE,
+      ownerTitle: sanitizeOwnerTitle(candidate.ownerTitle || DEFAULT_OWNER_TITLE) || DEFAULT_OWNER_TITLE,
+      ownerEpoch: effectiveOwner ? CURRENT_OWNER_EPOCH : undefined,
+      updatedAtMs: candidate.updatedAtMs ?? 0,
+    });
+  };
+
+  for (const row of presRes.data) {
+    mergeFallback({
+      userId: String(row.user_id ?? ''),
+      nickname: String(row.nickname ?? ''),
+      avatarUrl: String(row.avatar_url ?? ''),
+      isOwner: Boolean(row.is_owner),
+      isVip: Boolean(row.is_vip),
+      ownerStyle: String(row.owner_style ?? ''),
+      ownerTitle: String(row.owner_title ?? ''),
+      ownerEpoch: Number(row.owner_epoch ?? 0),
+      updatedAtMs: Number(row.last_active_at_ms ?? 0) || 0,
+    });
+  }
+
+  for (const row of voomRes.data) {
+    mergeFallback({
+      userId: String(row.author_id ?? ''),
+      nickname: String(row.author_name ?? ''),
+      avatarUrl: String(row.author_avatar_url ?? ''),
+      isOwner: Boolean(row.author_is_owner),
+      isVip: Boolean(row.author_is_vip),
+      ownerStyle: String(row.author_owner_style ?? ''),
+      ownerTitle: String(row.author_owner_title ?? ''),
+      ownerEpoch: Number(row.author_owner_epoch ?? 0),
+      updatedAtMs: Number(row.created_at_ms ?? 0) || 0,
+    });
+  }
+
+  for (const row of friendsRes.data) {
+    mergeFallback({
+      userId: String(row.friend_id ?? ''),
+      nickname: String(row.nickname ?? ''),
+      statusMessage: String(row.status_message ?? ''),
+      isOwner: Boolean(row.is_owner),
+      isVip: Boolean(row.is_vip),
+      ownerStyle: String(row.owner_style ?? ''),
+      ownerTitle: String(row.owner_title ?? ''),
+      updatedAtMs: Number(row.added_at_ms ?? 0) || 0,
+    });
+  }
+
+  for (const row of msgsRes.data) {
+    mergeFallback({
+      userId: String(row.sender_id ?? ''),
+      nickname: String(row.sender_name ?? ''),
+      isOwner: Boolean(row.sender_is_owner),
+      isVip: Boolean(row.sender_is_vip),
+      ownerStyle: String(row.sender_owner_style ?? ''),
+      ownerTitle: String(row.sender_owner_title ?? ''),
+      ownerEpoch: Number(row.sender_owner_epoch ?? 0),
+      updatedAtMs: Number(row.created_at_ms ?? 0) || 0,
+    });
+  }
+
+  for (const row of reqRes.data) {
+    mergeFallback({
+      userId: String(row.from_user_id ?? ''),
+      nickname: String(row.from_nickname ?? ''),
+      statusMessage: String(row.from_status_message ?? ''),
+      avatarUrl: String(row.from_avatar_url ?? ''),
+      isOwner: Boolean(row.from_is_owner),
+      isVip: Boolean(row.from_is_vip),
+      updatedAtMs: Number(row.created_at_ms ?? 0) || 0,
+    });
+    mergeFallback({
+      userId: String(row.to_user_id ?? ''),
+      nickname: String(row.to_nickname ?? ''),
+      statusMessage: String(row.to_status_message ?? ''),
+      avatarUrl: String(row.to_avatar_url ?? ''),
+      isOwner: Boolean(row.to_is_owner),
+      isVip: Boolean(row.to_is_vip),
+      updatedAtMs: Number(row.created_at_ms ?? 0) || 0,
+    });
+  }
+
+  const list = Array.from(byId.values());
+  list.sort((a, b) => (b.updatedAtMs ?? 0) - (a.updatedAtMs ?? 0));
+  return list;
+}
+
 export async function fetchAllRegisteredUsers(params?: {
   limitCount?: number;
   forceRefresh?: boolean;
 }): Promise<ChatUserProfile[]> {
-  const limitCount = Math.max(10, Math.min(200, params?.limitCount ?? 150));
+  const limitCount = Math.max(10, Math.min(500, params?.limitCount ?? 400));
   const now = Date.now();
   if (
     !params?.forceRefresh &&
@@ -197,21 +638,14 @@ export async function fetchAllRegisteredUsers(params?: {
     return inFlightUsersFetch;
   }
 
-  inFlightUsersFetch = (async () => {
-    const client = requireSupabase();
-    const { data, error } = await client
-      .from('users')
-      .select('*')
-      .order('updated_at_ms', { ascending: false })
-      .limit(limitCount);
-    if (error) throw formatSupabaseError(error, 'ユーザー一覧取得');
-    const list = ((data ?? []) as DbRow[]).map(mapUserProfileRow);
-    list.sort((a, b) => (b.updatedAtMs ?? 0) - (a.updatedAtMs ?? 0));
-    cachedRegisteredUsers = { list, fetchedAtMs: Date.now() };
-    return list;
-  })().finally(() => {
-    inFlightUsersFetch = null;
-  });
+  inFlightUsersFetch = fetchDirectoryWithRecovery(limitCount)
+    .then((list) => {
+      cachedRegisteredUsers = { list, fetchedAtMs: Date.now() };
+      return list;
+    })
+    .finally(() => {
+      inFlightUsersFetch = null;
+    });
 
   return inFlightUsersFetch;
 }
@@ -223,24 +657,13 @@ export function invalidateRegisteredUsersCache(): void {
 export function subscribeToAllRegisteredUsers(
   onUsers: (users: ChatUserProfile[]) => void,
   onError?: (err: Error) => void,
-  limitCount: number = 150
+  limitCount: number = 400
 ): () => void {
-  const safeLimit = Math.max(10, Math.min(200, limitCount));
+  const safeLimit = Math.max(10, Math.min(500, limitCount));
   return subscribeSupabaseQuery({
     channelName: 'all_users',
     table: 'users',
-    fetcher: async () => {
-      const client = requireSupabase();
-      const { data, error } = await client
-        .from('users')
-        .select('*')
-        .order('updated_at_ms', { ascending: false })
-        .limit(safeLimit);
-      if (error) throw error;
-      const list = ((data ?? []) as DbRow[]).map(mapUserProfileRow);
-      list.sort((a, b) => (b.updatedAtMs ?? 0) - (a.updatedAtMs ?? 0));
-      return list;
-    },
+    fetcher: () => fetchDirectoryWithRecovery(safeLimit),
     onData: onUsers,
     onError: (err) => {
       console.warn('Global user directory sync warning:', err.message);
@@ -256,7 +679,7 @@ export async function fetchMultipleUserProfiles(
 ): Promise<Record<string, ChatUserProfile>> {
   const uniqueIds = Array.from(
     new Set(userIds.map((id) => id.trim()).filter((id) => isValidEntityId(id)))
-  ).slice(0, 30);
+  ).slice(0, 100);
   if (uniqueIds.length === 0) return {};
 
   const result: Record<string, ChatUserProfile> = {};
@@ -314,7 +737,7 @@ async function upsertUserRoomEntry(
           room_id: params.roomId,
           type: params.type,
           name: cleanName,
-          member_ids: params.memberIds.slice(0, 30),
+          member_ids: params.memberIds.slice(0, 100),
           last_message_text: (params.lastMessageText ?? '').slice(0, 120),
           last_message_at_ms: params.lastMessageAtMs ?? 0,
           last_sender_id: (params.lastSenderId ?? '').slice(0, 64),
@@ -340,7 +763,7 @@ async function upsertUserRoomEntry(
           ...(params.lastSenderId !== undefined
             ? { last_sender_id: params.lastSenderId.slice(0, 64) }
             : {}),
-          member_ids: params.memberIds.slice(0, 30),
+          member_ids: params.memberIds.slice(0, 100),
           updated_at_ms: nowMs,
         })
         .eq('owner_id', ownerId)
@@ -538,7 +961,7 @@ export function subscribeToMyRooms(
         .eq('owner_id', userId)
         .order('is_pinned', { ascending: false })
         .order('last_message_at_ms', { ascending: false })
-        .limit(40);
+        .limit(100);
       if (error) throw error;
       const list = ((data ?? []) as DbRow[]).map(mapRoomRow);
       list.sort((a, b) => {
@@ -561,7 +984,9 @@ export async function createGroupRoom(
   const client = requireSupabase();
   const roomId = generateRandomId('grp');
   const cleanName = sanitizeRoomName(groupName) || 'グループトーク';
-  const members = Array.from(new Set([myUserId, ...friendIds])).slice(0, 30);
+  const members = Array.from(new Set([myUserId, ...friendIds]))
+    .filter((uid) => Boolean(uid) && uid !== AI_FRIEND_USER_ID && isValidEntityId(uid))
+    .slice(0, 100);
   const nowMs = Date.now();
 
   const { error } = await client.from('rooms').upsert(
@@ -717,7 +1142,7 @@ export function ensureRoomExists(
     if (effectiveType === 'dm' || effectiveType === 'group') {
       const targets = Array.from(new Set([...resolvedMemberIds, ...memberIds].filter(Boolean))).slice(
         0,
-        30
+        100
       );
       await Promise.all(
         targets.map((memberId) =>
@@ -1266,40 +1691,20 @@ export async function compressAvatarImage(file: File): Promise<string> {
 let kukuConsecutiveFailures = 0;
 let kukuCooldownUntilMs = 0;
 
-function isAnimatedGifFile(file: File): boolean {
-  return (
-    (file.type === 'image/gif' || /\.gif$/i.test(file.name)) &&
-    file.size > 0 &&
-    file.size <= MAX_KUKU_IMAGE_BYTES
-  );
-}
-
-async function tryAutoUploadImageToKuku(
+async function tryAutoOriginalImageUploadToKuku(
   file: File,
-  compressedBlob: Blob,
-  baseName: string,
-  mimeType: string,
   onProgress?: (pct: number) => void
 ): Promise<string | null> {
   const now = Date.now();
   if (now < kukuCooldownUntilMs) {
     return null;
   }
-
-  const useOriginalGif = isAnimatedGifFile(file);
-  const ext = useOriginalGif
-    ? 'gif'
-    : mimeType === 'image/png'
-      ? 'png'
-      : mimeType === 'image/webp'
-        ? 'webp'
-        : 'jpg';
-  const targetBlob: Blob = useOriginalGif ? file : compressedBlob;
-  const targetType = useOriginalGif ? 'image/gif' : mimeType;
+  if (file.size <= 0 || file.size > MAX_KUKU_IMAGE_BYTES) {
+    return null;
+  }
 
   try {
-    const kukuFile = new File([targetBlob], `${baseName}.${ext}`, { type: targetType });
-    const res = await uploadFileToKuku(kukuFile, {
+    const res = await uploadFileToKuku(file, {
       expectedKind: 'image',
       maxBytes: MAX_KUKU_IMAGE_BYTES,
       onProgress,
@@ -1321,20 +1726,10 @@ async function tryAutoUploadImageToKuku(
 
 async function uploadImageToKukuOrFallback(
   file: File,
-  messageId: string,
+  _messageId: string,
   onProgress?: (pct: number) => void
 ): Promise<string> {
-  const { blob } = isAnimatedGifFile(file)
-    ? { blob: file }
-    : await compressImage(file, 1280, 0.85);
-
-  const kukuUrl = await tryAutoUploadImageToKuku(
-    file,
-    blob,
-    messageId,
-    isAnimatedGifFile(file) ? 'image/gif' : 'image/jpeg',
-    onProgress
-  );
+  const kukuUrl = await tryAutoOriginalImageUploadToKuku(file, onProgress);
   if (kukuUrl) {
     return kukuUrl;
   }
@@ -2289,7 +2684,7 @@ export async function renameGroupRoom(
   await Promise.all(
     memberIds
       .filter((uid) => Boolean(uid) && uid !== AI_FRIEND_USER_ID)
-      .slice(0, 30)
+      .slice(0, 100)
       .map((uid) =>
         client
           .from('user_rooms')
@@ -2307,20 +2702,59 @@ export async function addMembersToGroupRoom(
   currentMemberIds: string[],
   newMemberIds: string[]
 ): Promise<string[]> {
-  const merged = Array.from(new Set([...currentMemberIds, ...newMemberIds]))
-    .filter((uid) => Boolean(uid) && uid !== AI_FRIEND_USER_ID && isValidEntityId(uid))
-    .slice(0, 30);
   const client = requireSupabase();
-  const nowMs = Date.now();
-
-  const { error } = await client
+  const { data: roomSnap } = await client
     .from('rooms')
-    .update({
-      member_ids: merged,
-      updated_at_ms: nowMs,
-    })
-    .eq('room_id', roomDocId);
-  if (error) throwSupabaseError(error, 'メンバー招待');
+    .select('name, member_ids, last_message_text, last_message_at_ms, last_sender_id')
+    .eq('room_id', roomDocId)
+    .maybeSingle();
+
+  const dbMembers = Array.isArray(roomSnap?.member_ids)
+    ? roomSnap.member_ids.filter((v): v is string => typeof v === 'string')
+    : [];
+  const merged = Array.from(new Set([...dbMembers, ...currentMemberIds, ...newMemberIds]))
+    .filter((uid) => Boolean(uid) && uid !== AI_FRIEND_USER_ID && isValidEntityId(uid))
+    .slice(0, 100);
+  const nowMs = Date.now();
+  const resolvedName =
+    (typeof roomSnap?.name === 'string' && roomSnap.name.trim()) || sanitizeRoomName(roomName) || 'グループトーク';
+  const lastText =
+    typeof roomSnap?.last_message_text === 'string' && roomSnap.last_message_text
+      ? roomSnap.last_message_text
+      : `${resolvedName}に参加しました`;
+  const lastAtMs = Number(roomSnap?.last_message_at_ms ?? 0) || nowMs;
+
+  if (!roomSnap) {
+    const { error } = await client.from('rooms').upsert(
+      {
+        room_id: roomDocId,
+        type: 'group',
+        name: resolvedName,
+        member_ids: merged,
+        last_message_text: lastText,
+        last_message_at_ms: lastAtMs,
+        last_sender_id: '',
+        pinned_message_id: '',
+        pinned_preview: '',
+        pinned_sender_name: '',
+        created_at_ms: nowMs,
+        updated_at_ms: nowMs,
+      },
+      { onConflict: 'room_id' }
+    );
+    if (error) throwSupabaseError(error, 'メンバー招待');
+  } else {
+    const { error } = await client
+      .from('rooms')
+      .update({
+        member_ids: merged,
+        updated_at_ms: nowMs,
+      })
+      .eq('room_id', roomDocId);
+    if (error) throwSupabaseError(error, 'メンバー招待');
+  }
+
+  ensuredRoomSignatureCache.delete(roomDocId);
 
   await Promise.all(
     merged.map(async (uid) => {
@@ -2334,21 +2768,54 @@ export async function addMembersToGroupRoom(
         await upsertUserRoomEntry(uid, {
           roomId: roomDocId,
           type: 'group',
-          name: roomName,
+          name: resolvedName,
           memberIds: merged,
-          lastMessageText: `${roomName}に参加しました`,
-          lastMessageAtMs: nowMs,
+          lastMessageText: lastText,
+          lastMessageAtMs: lastAtMs,
         });
       } else {
         await client
           .from('user_rooms')
-          .update({ member_ids: merged, updated_at_ms: nowMs })
+          .update({ name: resolvedName, member_ids: merged, updated_at_ms: nowMs })
           .eq('owner_id', uid)
           .eq('room_id', roomDocId);
       }
     })
   );
   return merged;
+}
+
+export async function leaveGroupRoom(roomDocId: string, userId: string): Promise<void> {
+  const cleanId = userId.trim();
+  if (!cleanId) return;
+  const client = requireSupabase();
+  const nowMs = Date.now();
+  const { data: roomSnap } = await client
+    .from('rooms')
+    .select('member_ids')
+    .eq('room_id', roomDocId)
+    .maybeSingle();
+  const existing = Array.isArray(roomSnap?.member_ids)
+    ? roomSnap.member_ids.filter((v): v is string => typeof v === 'string')
+    : [];
+  const nextMembers = existing.filter((id) => id !== cleanId);
+
+  await client
+    .from('rooms')
+    .update({ member_ids: nextMembers, updated_at_ms: nowMs })
+    .eq('room_id', roomDocId);
+
+  await Promise.all([
+    client.from('user_rooms').delete().eq('owner_id', cleanId).eq('room_id', roomDocId),
+    ...nextMembers.slice(0, 100).map((uid) =>
+      client
+        .from('user_rooms')
+        .update({ member_ids: nextMembers, updated_at_ms: nowMs })
+        .eq('owner_id', uid)
+        .eq('room_id', roomDocId)
+    ),
+  ]);
+  ensuredRoomSignatureCache.delete(roomDocId);
 }
 
 // ============================================================================
@@ -2798,12 +3265,12 @@ export async function createCustomSticker(params: {
   );
 
   let imageUrl = dataUrl;
-  const kukuStickerUrl = await tryAutoUploadImageToKuku(
-    params.file,
-    blob,
-    stickerId,
-    mimeType
+  const stickerFile = new File(
+    [blob],
+    `${stickerId}.${mimeType === 'image/png' ? 'png' : 'webp'}`,
+    { type: mimeType }
   );
+  const kukuStickerUrl = await tryAutoOriginalImageUploadToKuku(stickerFile);
   if (kukuStickerUrl) {
     imageUrl = kukuStickerUrl;
   }
@@ -3096,7 +3563,7 @@ export function subscribeToOutgoingFriendRequests(
 
 async function uploadVoomImageToKukuOrFallback(
   file: File,
-  postId: string,
+  _postId: string,
   onProgress?: (pct: number) => void
 ): Promise<string> {
   const isImg =
@@ -3105,17 +3572,8 @@ async function uploadVoomImageToKukuOrFallback(
   if (!isImg) {
     throw new Error('画像ファイルを選択してください');
   }
-  const { blob } = isAnimatedGifFile(file)
-    ? { blob: file }
-    : await compressImage(file, 1280, 0.85);
 
-  const kukuUrl = await tryAutoUploadImageToKuku(
-    file,
-    blob,
-    postId,
-    isAnimatedGifFile(file) ? 'image/gif' : 'image/jpeg',
-    onProgress
-  );
+  const kukuUrl = await tryAutoOriginalImageUploadToKuku(file, onProgress);
   if (kukuUrl) {
     return kukuUrl;
   }

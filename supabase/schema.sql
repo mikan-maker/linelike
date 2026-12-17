@@ -10,6 +10,7 @@ CREATE TABLE IF NOT EXISTS public.users (
   nickname TEXT NOT NULL DEFAULT 'ゲスト',
   status_message TEXT NOT NULL DEFAULT '',
   avatar_url TEXT NOT NULL DEFAULT '',
+  password_hash TEXT NOT NULL DEFAULT '',
   is_owner BOOLEAN NOT NULL DEFAULT false,
   is_vip BOOLEAN NOT NULL DEFAULT false,
   owner_style TEXT NOT NULL DEFAULT 'gold_crown',
@@ -20,6 +21,7 @@ CREATE TABLE IF NOT EXISTS public.users (
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS password_hash TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_users_updated_at_ms ON public.users (updated_at_ms DESC);
 
 -- 2. 友達リスト

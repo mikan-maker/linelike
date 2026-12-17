@@ -10,6 +10,7 @@ import {
   Phone,
   Search,
   Share2,
+  UserPlus,
   Users,
   Video,
 } from 'lucide-react';
@@ -28,6 +29,8 @@ interface ChatHeaderProps {
   headerClass?: string;
   viewerIsOwner?: boolean;
   canViewUserIds?: boolean;
+  isGroupRoom?: boolean;
+  groupMemberCount?: number;
   roomParticipantCount?: number;
   onlineCount?: number;
   isRoomLocked?: boolean;
@@ -39,6 +42,7 @@ interface ChatHeaderProps {
   dmPeerOwnerTitle?: string;
   onOpenOwnerConsole?: () => void;
   onOpenRoomParticipants?: () => void;
+  onOpenGroupMembers?: () => void;
   onBack: () => void;
   onToggleSearch: () => void;
   onStartAudioCall: () => void;
@@ -60,6 +64,8 @@ export function ChatHeader({
   headerClass = 'bg-[#52709E]',
   viewerIsOwner = false,
   canViewUserIds,
+  isGroupRoom = false,
+  groupMemberCount = 0,
   roomParticipantCount = 0,
   onlineCount = 0,
   isRoomLocked = false,
@@ -71,6 +77,7 @@ export function ChatHeader({
   dmPeerOwnerTitle,
   onOpenOwnerConsole,
   onOpenRoomParticipants,
+  onOpenGroupMembers,
   onBack,
   onToggleSearch,
   onStartAudioCall,
@@ -159,6 +166,23 @@ export function ChatHeader({
 
       {/* Right Action Controls */}
       <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
+        {isGroupRoom && onOpenGroupMembers && (
+          <button
+            type="button"
+            onClick={onOpenGroupMembers}
+            data-testid="open-group-members-btn"
+            aria-label="メンバー確認・グループに人を追加"
+            title="メンバー確認・追加"
+            className="min-h-[30px] sm:min-h-[34px] px-2 rounded-full bg-[#06C755] hover:bg-[#05b34c] text-white text-[11px] font-bold flex items-center gap-1 transition-colors shrink-0 cursor-pointer whitespace-nowrap shadow-xs"
+          >
+            <UserPlus className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>追加</span>
+            {groupMemberCount > 0 && (
+              <span className="tabular-nums opacity-90">{groupMemberCount}</span>
+            )}
+          </button>
+        )}
+
         {viewerIsOwner && onOpenRoomParticipants && (
           <button
             type="button"

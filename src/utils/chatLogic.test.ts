@@ -27,6 +27,7 @@ import {
   countUnreadMessagesInRoom,
   CURRENT_OWNER_EPOCH,
   DEFAULT_CHAT_PREFERENCES,
+  deriveAuthPasswordNoteId,
   deriveDmRoomId,
   deriveFriendRequestId,
   deriveKeepMemoRoomId,
@@ -62,6 +63,7 @@ import {
   getUnreadIncomingMessageIds,
   getWallpaperTheme,
   groupActiveVoomStoriesByAuthor,
+  hashUserLoginPassword,
   isEffectiveOwner,
   isKeepMemoRoom,
   isLikelyTestUserName,
@@ -86,6 +88,7 @@ import {
   parseSmartReplySuggestions,
   parseVoteIndices,
   sanitizeCustomStickerLabel,
+  saveChatPreferences,
   sha256Hex,
   shouldNotifyIncomingMessage,
   shouldTriggerInAppNotification,
@@ -102,7 +105,9 @@ import {
   togglePollVote,
   toggleReactionMap,
   toggleVoomLikeMap,
+  validateNewLoginPassword,
   validateOutgoingText,
+  verifyUserLoginPasswordHash,
   verifyOwnerPassword,
   verifyVipPassword,
   VIP_BADGE_LABEL,
@@ -1477,6 +1482,87 @@ test('V.5.1.0: Video preview, VOOM story expiry, Supabase 500MB quota, test-acco
   assert.equal(metrics.words, 2);
   assert.equal(metrics.utf8Bytes, 3 * 3 + 1 + 3);
 });
+
+test('u_ID optional password auth helpers, stickerBurstMode pref, and room+directory user discovery work accurately', () => {
+  // Password validation: empty string allowed (passwordless / clear), 1-3 chars rejected, >=4 chars accepted
+  assert.equal(validateNewLoginPassword(''), null);
+  assert.equal(validateNewLoginPassword('   '), null);
+  assert.ok(validateNewLoginPassword('123'));
+  assert.equal(validateNewLoginPassword('1234'), null);
+  assert.ok(validateNewLoginPassword('x'.repeat(65)));
+
+  // Empty stored hash allows u_ID-only login with no password
+  assert.equal(verifyUserLoginPasswordHash('u_alpha', '', ''), true);
+  assert.equal(verifyUserLoginPasswordHash('u_alpha', 'anything', ''), true);
+
+  // Configured hash requires exact salted password match
+  const hashA = hashUserLoginPassword('u_alpha', 'secret123');
+  assert.equal(hashA.length, 64);
+  assert.equal(verifyUserLoginPasswordHash('u_alpha', 'secret123', hashA), true);
+  assert.equal(verifyUserLoginPasswordHash('u_alpha', '', hashA), false);
+  assert.equal(verifyUserLoginPasswordHash('u_alpha', 'wrong123', hashA), false);
+  assert.equal(verifyUserLoginPasswordHash('u_beta', 'secret123', hashA), false);
+  assert.equal(deriveAuthPasswordNoteId('u_alpha'), 'auth_pw_u_alpha');
+
+  // stickerBurstMode defaults to false and persists via saveChatPreferences
+  assert.equal(DEFAULT_CHAT_PREFERENCES.stickerBurstMode, false);
+  const storageMap = new Map<string, string>();
+  const prevWin = (globalThis as { window?: unknown }).window;
+  (globalThis as { window?: unknown }).window = {
+    localStorage: {
+      getItem: (k: string) => storageMap.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        storageMap.set(k, v);
+      },
+      removeItem: (k: string) => {
+        storageMap.delete(k);
+      },
+    },
+  };
+  try {
+    assert.equal(loadChatPreferences().stickerBurstMode, false);
+    saveChatPreferences({ ...DEFAULT_CHAT_PREFERENCES, stickerBurstMode: true });
+    assert.equal(loadChatPreferences().stickerBurstMode, true);
+  } finally {
+    (globalThis as { window?: unknown }).window = prevWin;
+  }
+
+  // Room + directory merge discovers members even before they were added as friends
+  const merged = collectDiscoveredUsers({
+    selfProfile: { userId: 'u_me', nickname: '自分', statusMessage: '', avatarUrl: '' },
+    friends: [],
+    rooms: [
+      {
+        roomId: 'grp_1',
+        name: '吹奏楽部',
+        type: 'group',
+        memberIds: ['u_me', 'u_recovered_sender'],
+        lastMessageText: 'テスト',
+        lastMessageAtMs: 5000,
+        lastSenderId: 'u_recovered_sender',
+        isPinned: false,
+        pinnedMessageId: '',
+        pinnedPreview: '',
+        pinnedSenderName: '',
+      },
+    ],
+    recentAccounts: [],
+    allUsers: [
+      {
+        userId: 'u_recovered_sender',
+        nickname: 'TNTSaku',
+        statusMessage: '',
+        avatarUrl: '',
+        updatedAtMs: 4000,
+      },
+    ],
+  });
+  const found = merged.find((u) => u.userId === 'u_recovered_sender');
+  assert.ok(found);
+  assert.equal(found?.nickname, 'TNTSaku');
+  assert.deepEqual(found?.roomIds, ['grp_1']);
+});
+
 
 
 

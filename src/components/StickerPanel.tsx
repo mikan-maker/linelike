@@ -23,9 +23,13 @@ import { createCustomSticker, deleteCustomSticker } from '../services/chatServic
 interface StickerPanelProps {
   isOpen: boolean;
   previewMode?: boolean;
+  burstMode?: boolean;
+  burstSentCount?: number;
   currentUserProfile?: ChatUserProfile;
   viewerIsOwner?: boolean;
   onTogglePreviewMode?: () => void;
+  onToggleBurstMode?: () => void;
+  onClose?: () => void;
   onSelectSticker: (stickerId: string) => void;
 }
 
@@ -34,9 +38,13 @@ type PanelTab = StickerPackId | 'fav_recent';
 export function StickerPanel({
   isOpen,
   previewMode = false,
+  burstMode = false,
+  burstSentCount = 0,
   currentUserProfile,
   viewerIsOwner = false,
   onTogglePreviewMode,
+  onToggleBurstMode,
+  onClose,
   onSelectSticker,
 }: StickerPanelProps) {
   const [activeTab, setActiveTab] = useState<PanelTab>('pack_sc');
@@ -120,7 +128,7 @@ export function StickerPanel({
   };
 
   const handleStickerTap = (stickerId: string) => {
-    if (previewMode) {
+    if (previewMode && !burstMode) {
       if (previewStickerId === stickerId) {
         sendStickerNow(stickerId);
       } else {
@@ -426,7 +434,36 @@ export function StickerPanel({
               )}
             </div>
 
-            {onTogglePreviewMode && (
+            {onToggleBurstMode && (
+              <label
+                title="連打モード（送信してもスタンプパネルを閉じません）"
+                className={`min-h-[32px] px-2 rounded-xl text-[11px] font-bold flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer border transition-colors select-none ${
+                  burstMode
+                    ? 'bg-[#06C755]/12 border-[#06C755] text-[#059642]'
+                    : 'bg-slate-100 border-transparent text-slate-600 hover:bg-slate-200'
+                }`}
+              >
+                <input
+                  type="checkbox"
+                  checked={burstMode}
+                  onChange={() => {
+                    setPreviewStickerId(null);
+                    onToggleBurstMode();
+                  }}
+                  aria-label="スタンプ連打モードを切り替え"
+                  data-testid="sticker-panel-burst-checkbox"
+                  className="w-3.5 h-3.5 accent-[#06C755] cursor-pointer m-0"
+                />
+                <span>連打</span>
+                {burstMode && burstSentCount > 0 && (
+                  <span className="tabular-nums text-[10px] font-extrabold text-[#059642]">
+                    ({burstSentCount})
+                  </span>
+                )}
+              </label>
+            )}
+
+            {onTogglePreviewMode && !burstMode && (
               <button
                 type="button"
                 role="switch"
@@ -437,14 +474,26 @@ export function StickerPanel({
                 }}
                 aria-label="スタンプ送信前プレビューを切り替え"
                 title="誤爆防止の送信前プレビュー"
-                className={`min-h-[32px] px-2.5 rounded-xl text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer border transition-colors ${
+                className={`min-h-[32px] px-2 rounded-xl text-[11px] font-semibold flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer border transition-colors ${
                   previewMode
                     ? 'bg-[#06C755]/12 border-[#06C755] text-[#059642]'
                     : 'bg-slate-100 border-transparent text-slate-600 hover:bg-slate-200'
                 }`}
               >
                 <Eye className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>プレビュー</span>
+                <span className="hidden xs:inline sm:inline">確認</span>
+              </button>
+            )}
+
+            {onClose && (
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="スタンプパネルを閉じる"
+                data-testid="sticker-panel-close-btn"
+                className="min-w-[32px] min-h-[32px] rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-500 hover:text-slate-800 flex items-center justify-center shrink-0 cursor-pointer transition-colors"
+              >
+                <X className="w-4 h-4" aria-hidden="true" />
               </button>
             )}
           </div>

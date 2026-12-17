@@ -37,10 +37,12 @@ import {
   fetchUserProfileById,
   forwardMessageToRoom,
   invalidateRegisteredUsersCache,
+  leaveGroupRoom,
   saveUserPushSubscription,
   sendFriendRequest,
   sendOwnerAnnouncement,
   sendTextMessage,
+  setUserLoginPassword,
   subscribeToAllBans,
   subscribeToCustomStickers,
   subscribeToFriends,
@@ -54,6 +56,7 @@ import {
   toggleRoomPinned,
   unbanUserAccount,
   updateRoomModerationSettings,
+  verifyUserLoginCredentials,
 } from './services/chatService';
 import {
   AI_FRIEND_PROFILE,
@@ -306,7 +309,7 @@ function ChatAppContent() {
   }, [globalToast]);
 
   const refreshRegisteredUsers = useCallback((forceRefresh = false) => {
-    void fetchAllRegisteredUsers({ limitCount: 150, forceRefresh })
+    void fetchAllRegisteredUsers({ limitCount: 400, forceRefresh })
       .then((list) => {
         setAllRegisteredUsers(list);
       })
@@ -396,13 +399,25 @@ function ChatAppContent() {
     };
   }, [refreshRegisteredUsers, userProfile?.userId]);
 
-  // Refresh user directory when opening Friends tab, Quick Switcher, or Owner Console (TTL cached 90s)
+  // Refresh user directory when opening Friends tab, Group Creator, Quick Switcher, or Owner Console
   useEffect(() => {
     if (!userProfile?.userId) return;
-    if (activeTab === 'friends' || showQuickSwitcher || ownerConsoleState.open) {
-      refreshRegisteredUsers(false);
+    if (
+      activeTab === 'friends' ||
+      showQuickSwitcher ||
+      ownerConsoleState.open ||
+      isCreateGroupOpen
+    ) {
+      refreshRegisteredUsers(isCreateGroupOpen || activeTab === 'friends');
     }
-  }, [activeTab, ownerConsoleState.open, refreshRegisteredUsers, showQuickSwitcher, userProfile?.userId]);
+  }, [
+    activeTab,
+    isCreateGroupOpen,
+    ownerConsoleState.open,
+    refreshRegisteredUsers,
+    showQuickSwitcher,
+    userProfile?.userId,
+  ]);
 
   // Keep local profile VIP flag aligned with vipPrefs on startup or reload
   useEffect(() => {
@@ -794,10 +809,19 @@ function ChatAppContent() {
     }
   }, [ownerPrefs.isOwner, ownerPrefs.ownerEpoch, pendingInviteId, userProfile]);
 
-  const handleOnboardingComplete = async (nickname: string) => {
+  const handleOnboardingComplete = async (nickname: string, initialPassword?: string) => {
     const profile = saveUserProfile(nickname);
     try {
       await syncUserProfileToCloud(profile);
+      if (initialPassword?.trim()) {
+        await setUserLoginPassword({
+          userId: profile.userId,
+          nickname: profile.nickname,
+          newPassword: initialPassword.trim(),
+        });
+      }
+      invalidateRegisteredUsersCache();
+      refreshRegisteredUsers(true);
     } catch (err) {
       console.warn('Onboarding cloud sync deferred:', err);
       setGlobalToast('ローカル開始しました（クラウド同期は後で再試行されます）');
@@ -805,7 +829,7 @@ function ChatAppContent() {
     setUserProfile(profile);
   };
 
-  const handleCreateNewAccount = async (nickname: string) => {
+  const handleCreateNewAccount = async (nickname: string, initialPassword?: string) => {
     const resetOwner = saveOwnerPreferences({
       ...DEFAULT_OWNER_PREFERENCES,
       showInlineUserIds: ownerPrefs.showInlineUserIds,
@@ -821,6 +845,15 @@ function ChatAppContent() {
     const profile = saveUserProfile(nickname);
     try {
       await syncUserProfileToCloud(profile);
+      if (initialPassword?.trim()) {
+        await setUserLoginPassword({
+          userId: profile.userId,
+          nickname: profile.nickname,
+          newPassword: initialPassword.trim(),
+        });
+      }
+      invalidateRegisteredUsersCache();
+      refreshRegisteredUsers(true);
     } catch (err) {
       console.warn('New account cloud sync deferred:', err);
     }
@@ -833,12 +866,9 @@ function ChatAppContent() {
     setGlobalToast(`新しいアカウント「${profile.nickname}」を作成しました`);
   };
 
-  const handleRestoreAccount = async (transferId: string) => {
+  const handleRestoreAccount = async (transferId: string, password = '') => {
     const cleanId = transferId.trim();
-    const cloudProfile = await fetchUserProfileById(cleanId);
-    if (!cloudProfile) {
-      throw new Error('指定されたアカウントIDが見つかりません');
-    }
+    const cloudProfile = await verifyUserLoginCredentials(cleanId, password);
     const effectiveCloudOwner = isEffectiveOwner(cloudProfile.isOwner, cloudProfile.ownerEpoch);
     const nextOwnerPrefs = saveOwnerPreferences({
       ...ownerPrefs,
@@ -870,6 +900,8 @@ function ChatAppContent() {
     setActiveRoomMessages([]);
     setActiveRoomPresence([]);
     setActiveRoomSummary(null);
+    invalidateRegisteredUsersCache();
+    refreshRegisteredUsers(true);
     setUserProfile(saved);
     setGlobalToast(`「${saved.nickname}」にログインしました`);
   };
@@ -886,6 +918,8 @@ function ChatAppContent() {
       ownerTitle: ownerPrefs.ownerTitle,
     });
     await syncUserProfileToCloud(saved);
+    invalidateRegisteredUsersCache();
+    refreshRegisteredUsers(true);
     setUserProfile(saved);
   };
 
@@ -1269,6 +1303,16 @@ function ChatAppContent() {
     );
   };
 
+  const handleLeaveGroup = async (targetRoomId: string) => {
+    if (!userProfile) return;
+    await leaveGroupRoom(targetRoomId, userProfile.userId);
+    setActiveRoom((prev) => (prev?.roomId === targetRoomId ? null : prev));
+    setActiveRoomMessages([]);
+    setActiveRoomPresence([]);
+    setActiveRoomSummary(null);
+    setGlobalToast('グループから退出しました');
+  };
+
   const unreadTalkCount = useMemo(() => {
     if (!userProfile) return 0;
     return computeTotalUnreadCount(rooms, userProfile.userId, roomReadMap, unreadCountsByRoom);
@@ -1407,6 +1451,7 @@ function ChatAppContent() {
             profile={userProfile}
             friends={friends}
             allUsers={allRegisteredUsers}
+            rooms={rooms}
             incomingRequests={incomingRequests}
             outgoingRequests={outgoingRequests}
             favoriteFriendIds={favoriteFriendIds}
@@ -1610,6 +1655,11 @@ function ChatAppContent() {
             onRoomMetaChange={setActiveRoomSummary}
             onToggleBookmark={handleToggleBookmarkMessage}
             onRoomRenamed={handleRoomRenamed}
+            onLeaveGroup={handleLeaveGroup}
+            onRefreshDirectory={() => {
+              invalidateRegisteredUsersCache();
+              refreshRegisteredUsers(true);
+            }}
             onDirectDmUser={(uid, hint) => void handleOpenDirectDmByUserId(uid, hint)}
             onToggleStealth={handleToggleStealth}
             onToggleMuteRoom={handleToggleMuteRoom}
@@ -1695,7 +1745,9 @@ function ChatAppContent() {
 
       <CreateGroupModal
         isOpen={isCreateGroupOpen}
+        myUserId={userProfile.userId}
         friends={friends}
+        allUsers={allRegisteredUsers}
         isSubmitting={isCreatingGroup}
         onCreateGroup={handleCreateGroup}
         onClose={() => setIsCreateGroupOpen(false)}

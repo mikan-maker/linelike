@@ -1,6 +1,6 @@
 import { resolvePushApiUrl } from '../utils/pushHelpers';
 
-export const MAX_KUKU_IMAGE_BYTES = 20 * 1024 * 1024; // 20 MiB
+export const MAX_KUKU_IMAGE_BYTES = 50 * 1024 * 1024; // 50 MiB
 export const MAX_KUKU_VIDEO_BYTES = 120 * 1024 * 1024; // 120 MiB
 export const MAX_KUKU_STORY_VIDEO_BYTES = 35 * 1024 * 1024; // 35 MiB
 

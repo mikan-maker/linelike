@@ -123,6 +123,7 @@ import { CallOverlay, type ActiveCallUiState } from './CallOverlay';
 import { ChatFooter } from './ChatFooter';
 import { ChatHeader } from './ChatHeader';
 import { ForwardMessageModal } from './ForwardMessageModal';
+import { GroupMembersModal } from './GroupMembersModal';
 import { ImageLightbox } from './ImageLightbox';
 import { MessageActionDialog } from './MessageActionDialog';
 import { MessageBubble, TypingIndicatorBubble } from './MessageBubble';
@@ -159,6 +160,8 @@ interface TalkRoomScreenProps {
     roomType: 'passphrase' | 'dm' | 'group'
   ) => void;
   onRoomRenamed?: (roomId: string, newName: string) => void;
+  onLeaveGroup?: (roomId: string) => Promise<void>;
+  onRefreshDirectory?: () => void;
   onDirectDmUser?: (userId: string, nicknameHint?: string) => void;
   onToggleStealth: () => void;
   onToggleMuteRoom: (roomId: string) => void;
@@ -198,6 +201,8 @@ export function TalkRoomScreen({
   onRoomMetaChange,
   onToggleBookmark,
   onRoomRenamed,
+  onLeaveGroup,
+  onRefreshDirectory,
   onDirectDmUser,
   onToggleStealth,
   onToggleMuteRoom,
@@ -236,6 +241,8 @@ export function TalkRoomScreen({
     loadRoomWallpaper(roomId)
   );
   const [isStickerOpen, setIsStickerOpen] = useState(false);
+  const [burstSentCount, setBurstSentCount] = useState(0);
+  const [isGroupMembersOpen, setIsGroupMembersOpen] = useState(false);
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [activeMatchIndex, setActiveMatchIndex] = useState(0);
@@ -1065,7 +1072,11 @@ export function TalkRoomScreen({
 
   const handleSendSticker = async (stickerId: string) => {
     if (!assertCanCompose()) return;
-    setIsStickerOpen(false);
+    if (!preferences.stickerBurstMode) {
+      setIsStickerOpen(false);
+    } else {
+      setBurstSentCount((c) => c + 1);
+    }
     try {
       await sendStickerMessage({
         roomDocId: roomId,
@@ -1553,6 +1564,8 @@ export function TalkRoomScreen({
         headerClass={activeWallpaper.headerClass}
         viewerIsOwner={viewerIsOwner}
         canViewUserIds={canViewUserIds}
+        isGroupRoom={roomType === 'group'}
+        groupMemberCount={currentRoomMemberIds.length}
         roomParticipantCount={roomParticipantCount}
         onlineCount={onlineCount}
         isRoomLocked={Boolean(roomMeta?.isLocked)}
@@ -1564,6 +1577,14 @@ export function TalkRoomScreen({
         dmPeerOwnerTitle={dmPeerInfo?.ownerTitle}
         onOpenOwnerConsole={onOpenOwnerConsole}
         onOpenRoomParticipants={onOpenRoomParticipants}
+        onOpenGroupMembers={
+          roomType === 'group'
+            ? () => {
+                onRefreshDirectory?.();
+                setIsGroupMembersOpen(true);
+              }
+            : undefined
+        }
         onBack={onBack}
         onToggleSearch={() => {
           setIsSearchOpen((prev) => !prev);
@@ -1996,6 +2017,8 @@ export function TalkRoomScreen({
       <StickerPanel
         isOpen={isStickerOpen}
         previewMode={preferences.stickerPreviewMode}
+        burstMode={preferences.stickerBurstMode}
+        burstSentCount={burstSentCount}
         currentUserProfile={profile}
         viewerIsOwner={viewerIsOwner}
         onTogglePreviewMode={() =>
@@ -2004,6 +2027,18 @@ export function TalkRoomScreen({
             stickerPreviewMode: !preferences.stickerPreviewMode,
           })
         }
+        onToggleBurstMode={() => {
+          const next = !preferences.stickerBurstMode;
+          setBurstSentCount(0);
+          onUpdatePreferences({
+            ...preferences,
+            stickerBurstMode: next,
+          });
+        }}
+        onClose={() => {
+          setIsStickerOpen(false);
+          setBurstSentCount(0);
+        }}
         onSelectSticker={(id) => void handleSendSticker(id)}
       />
 
@@ -2053,10 +2088,27 @@ export function TalkRoomScreen({
         mentionCandidates={mentionCandidates}
         enterToSend={preferences.enterToSend}
         stickerSuggestEnabled={preferences.stickerSuggestEnabled}
+        stickerBurstMode={preferences.stickerBurstMode}
         disabledReason={composerDisabledReason}
         slowModeRemainingSec={slowModeRemainingSec}
         onChangeDisappearingTtl={setDisappearingTtlSec}
-        onToggleStickerPanel={() => setIsStickerOpen((prev) => !prev)}
+        onToggleStickerPanel={() => {
+          setIsStickerOpen((prev) => {
+            if (prev) setBurstSentCount(0);
+            return !prev;
+          });
+        }}
+        onToggleStickerBurstMode={() => {
+          const next = !preferences.stickerBurstMode;
+          setBurstSentCount(0);
+          onUpdatePreferences({
+            ...preferences,
+            stickerBurstMode: next,
+          });
+          if (next && !isStickerOpen) {
+            setIsStickerOpen(true);
+          }
+        }}
         onCancelReply={() => setReplyingTo(null)}
         onSendText={handleSendText}
         onSendSticker={handleSendSticker}
@@ -2083,6 +2135,7 @@ export function TalkRoomScreen({
         }
         onInputFocus={() => {
           setIsStickerOpen(false);
+          setBurstSentCount(0);
           scrollToBottom(true);
         }}
       />
@@ -2192,6 +2245,7 @@ export function TalkRoomScreen({
         roomMemberIds={currentRoomMemberIds}
         roomPresence={roomPresence}
         friends={friends}
+        allUsers={allUsers}
         friendAliases={friendAliases}
         myUserId={profile.userId}
         polls={polls}
@@ -2238,7 +2292,37 @@ export function TalkRoomScreen({
         onOpenUtilitySuite={onOpenUtilitySuite}
         onRenameGroup={roomType === 'group' ? handleRenameGroup : undefined}
         onAddGroupMembers={roomType === 'group' ? handleAddGroupMembers : undefined}
+        onOpenGroupMembersModal={
+          roomType === 'group'
+            ? () => {
+                setIsRoomToolsOpen(false);
+                onRefreshDirectory?.();
+                setIsGroupMembersOpen(true);
+              }
+            : undefined
+        }
       />
+
+      {roomType === 'group' && (
+        <GroupMembersModal
+          isOpen={isGroupMembersOpen}
+          roomName={displayRoomName}
+          selfProfile={profile}
+          roomMemberIds={currentRoomMemberIds}
+          friends={friends}
+          allUsers={allUsers}
+          roomPresence={roomPresence}
+          messages={messages}
+          roomMeta={roomMeta}
+          friendAliases={friendAliases}
+          onAddMembers={handleAddGroupMembers}
+          onRenameGroup={handleRenameGroup}
+          onLeaveGroup={onLeaveGroup ? () => onLeaveGroup(roomId) : undefined}
+          onOpenDirectDm={onDirectDmUser}
+          onRefreshDirectory={onRefreshDirectory}
+          onClose={() => setIsGroupMembersOpen(false)}
+        />
+      )}
 
       <ImageLightbox
         message={previewImageMessage}

@@ -17,6 +17,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import { fetchUserProfileById } from '../services/chatService';
 import {
   AI_FRIEND_PROFILE,
   AI_FRIEND_USER_ID,
@@ -25,12 +26,14 @@ import {
   deriveDmRoomId,
   filterDirectoryUsers,
   formatRelativeActiveTime,
+  isValidEntityId,
   MAX_NICKNAME_LENGTH,
   type ChatUserProfile,
   type DirectoryRoleFilter,
   type DiscoveredUserEntry,
   type FriendEntry,
   type FriendRequestEntry,
+  type RoomSummary,
 } from '../utils/chatLogic';
 import { Avatar } from './Avatar';
 import { OwnerBadgeChip, OwnerIdChip, OwnerName, VipBadgeChip } from './OwnerBadge';
@@ -39,6 +42,7 @@ interface FriendsTabProps {
   profile: ChatUserProfile;
   friends: FriendEntry[];
   allUsers?: ChatUserProfile[];
+  rooms?: RoomSummary[];
   incomingRequests?: FriendRequestEntry[];
   outgoingRequests?: FriendRequestEntry[];
   favoriteFriendIds?: string[];
@@ -79,6 +83,7 @@ export function FriendsTab({
   profile,
   friends,
   allUsers = [],
+  rooms = [],
   incomingRequests = [],
   outgoingRequests = [],
   favoriteFriendIds = [],
@@ -150,12 +155,12 @@ export function FriendsTab({
     const list = collectDiscoveredUsers({
       selfProfile: profile,
       friends,
-      rooms: [],
+      rooms,
       recentAccounts: [],
       allUsers,
     });
     return list.filter((u) => u.userId !== profile.userId && u.userId !== AI_FRIEND_USER_ID);
-  }, [allUsers, friends, profile]);
+  }, [allUsers, friends, profile, rooms]);
 
   const filteredDirectory = useMemo(
     () =>
@@ -207,9 +212,27 @@ export function FriendsTab({
         setFriendIdInput('');
         setSuccessMsg('オーナー特権で承認なしに友達へ追加しました');
       } else {
-        const matched = allMemberEntries.find(
+        let matched = allMemberEntries.find(
           (u) => u.userId === clean || u.nickname.toLowerCase() === clean.toLowerCase()
         );
+        if (!matched && isValidEntityId(clean)) {
+          const fetched = await fetchUserProfileById(clean).catch(() => null);
+          if (fetched && fetched.userId !== profile.userId) {
+            matched = {
+              userId: fetched.userId,
+              nickname: fetched.nickname,
+              avatarUrl: fetched.avatarUrl,
+              statusMessage: fetched.statusMessage,
+              source: 'directory',
+              isOwner: Boolean(fetched.isOwner),
+              isVip: Boolean(fetched.isVip),
+              ownerStyle: fetched.ownerStyle,
+              ownerTitle: fetched.ownerTitle,
+              roomIds: [],
+              lastSeenAtMs: fetched.updatedAtMs ?? 0,
+            };
+          }
+        }
         if (!matched) {
           setError('登録ユーザーが見つかりません（下の名前検索からも申請できます）');
           return;

@@ -58,10 +58,12 @@ interface ChatFooterProps {
   mentionCandidates?: ReadonlyArray<DiscoveredUserEntry>;
   enterToSend?: boolean;
   stickerSuggestEnabled?: boolean;
+  stickerBurstMode?: boolean;
   disabledReason?: string | null;
   slowModeRemainingSec?: number;
   onChangeDisappearingTtl: (seconds: number) => void;
   onToggleStickerPanel: () => void;
+  onToggleStickerBurstMode?: () => void;
   onCancelReply: () => void;
   onSendText: (text: string) => Promise<void>;
   onSendSticker?: (stickerId: string) => Promise<void>;
@@ -100,10 +102,12 @@ export function ChatFooter({
   mentionCandidates = [],
   enterToSend = true,
   stickerSuggestEnabled = true,
+  stickerBurstMode = false,
   disabledReason = null,
   slowModeRemainingSec = 0,
   onChangeDisappearingTtl,
   onToggleStickerPanel,
+  onToggleStickerBurstMode,
   onCancelReply,
   onSendText,
   onSendSticker,
@@ -1212,23 +1216,50 @@ export function ChatFooter({
             </button>
           )}
 
-          <button
-            type="button"
-            disabled={isComposerLocked || slowModeRemainingSec > 0}
-            onClick={() => {
-              closeAllSubPanels();
-              onToggleStickerPanel();
-            }}
-            aria-label="スタンプパネルを開閉"
-            aria-pressed={isStickerOpen}
-            className={`min-w-[36px] min-h-[40px] rounded-full flex items-center justify-center transition-colors cursor-pointer shrink-0 disabled:opacity-40 ${
-              isStickerOpen
-                ? 'bg-[#06C755]/15 text-[#06C755]'
-                : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-            }`}
-          >
-            <Smile className="w-5 h-5" aria-hidden="true" />
-          </button>
+          <div className="flex items-end gap-0.5 shrink-0">
+            <button
+              type="button"
+              disabled={isComposerLocked || slowModeRemainingSec > 0}
+              onClick={() => {
+                closeAllSubPanels();
+                onToggleStickerPanel();
+              }}
+              aria-label="スタンプパネルを開閉"
+              aria-pressed={isStickerOpen}
+              data-testid="sticker-panel-toggle-btn"
+              className={`min-w-[34px] min-h-[40px] rounded-full flex items-center justify-center transition-colors cursor-pointer shrink-0 disabled:opacity-40 ${
+                isStickerOpen
+                  ? 'bg-[#06C755]/15 text-[#06C755]'
+                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+              }`}
+            >
+              <Smile className="w-5 h-5" aria-hidden="true" />
+            </button>
+
+            {onToggleStickerBurstMode && (
+              <label
+                title="チェックを入れるとスタンプを送ってもパネルが閉じず連打できます"
+                className={`min-w-[34px] min-h-[40px] px-1 rounded-xl border flex flex-col items-center justify-center gap-0.5 cursor-pointer select-none transition-colors shrink-0 ${
+                  stickerBurstMode
+                    ? 'bg-[#06C755]/12 border-[#06C755]/60 text-[#059642]'
+                    : 'bg-slate-50 border-slate-200 text-slate-500 hover:bg-slate-100'
+                }`}
+              >
+                <input
+                  type="checkbox"
+                  checked={stickerBurstMode}
+                  disabled={isComposerLocked}
+                  onChange={() => onToggleStickerBurstMode()}
+                  aria-label="スタンプ連打モード"
+                  data-testid="sticker-burst-checkbox"
+                  className="w-3.5 h-3.5 accent-[#06C755] cursor-pointer m-0"
+                />
+                <span className="text-[9px] font-bold leading-none whitespace-nowrap">
+                  連打
+                </span>
+              </label>
+            )}
+          </div>
 
           <div className="flex-1 min-w-0 relative">
             <textarea

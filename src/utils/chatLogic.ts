@@ -439,6 +439,7 @@ export interface ChatPreferences {
   bubbleDensity: ChatBubbleDensity;
   enterToSend: boolean;
   stickerPreviewMode: boolean;
+  stickerBurstMode: boolean;
   stickerSuggestEnabled: boolean;
   soundEffectsEnabled: boolean;
   desktopNotificationsEnabled: boolean;
@@ -449,6 +450,7 @@ export const DEFAULT_CHAT_PREFERENCES: ChatPreferences = {
   bubbleDensity: 'standard',
   enterToSend: true,
   stickerPreviewMode: false,
+  stickerBurstMode: false,
   stickerSuggestEnabled: true,
   soundEffectsEnabled: true,
   desktopNotificationsEnabled: true,
@@ -1513,6 +1515,10 @@ export function loadChatPreferences(): ChatPreferences {
         typeof parsed.stickerPreviewMode === 'boolean'
           ? parsed.stickerPreviewMode
           : DEFAULT_CHAT_PREFERENCES.stickerPreviewMode,
+      stickerBurstMode:
+        typeof parsed.stickerBurstMode === 'boolean'
+          ? parsed.stickerBurstMode
+          : DEFAULT_CHAT_PREFERENCES.stickerBurstMode,
       stickerSuggestEnabled:
         typeof parsed.stickerSuggestEnabled === 'boolean'
           ? parsed.stickerSuggestEnabled
@@ -1937,6 +1943,55 @@ export function verifyVipPassword(candidate: string): boolean {
     diff |= digest.charCodeAt(i) ^ VIP_PASSWORD_SHA256.charCodeAt(i);
   }
   return diff === 0;
+}
+
+export const USER_AUTH_NOTE_ROOM_ID = '__sys_auth_pw__';
+const USER_AUTH_SALT = 'linelike_user_pw_v1:';
+export const MIN_USER_PASSWORD_LENGTH = 4;
+export const MAX_USER_PASSWORD_LENGTH = 64;
+
+export function deriveAuthPasswordNoteId(userId: string): string {
+  return `auth_pw_${userId.trim()}`;
+}
+
+export function hashUserLoginPassword(userId: string, password: string): string {
+  const cleanId = userId.trim();
+  const cleanPw = password.trim();
+  if (!cleanId || !cleanPw) return '';
+  return sha256Hex(`${USER_AUTH_SALT}${cleanId}:${cleanPw}`);
+}
+
+export function verifyUserLoginPasswordHash(
+  userId: string,
+  candidatePassword: string,
+  storedHash: string
+): boolean {
+  const cleanStored = storedHash.trim();
+  if (!cleanStored) {
+    // No password configured on account -> u_ ID alone is sufficient
+    return true;
+  }
+  const cleanPw = candidatePassword.trim();
+  if (!cleanPw) return false;
+  const digest = hashUserLoginPassword(userId, cleanPw);
+  if (digest.length !== cleanStored.length) return false;
+  let diff = 0;
+  for (let i = 0; i < digest.length; i++) {
+    diff |= digest.charCodeAt(i) ^ cleanStored.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+export function validateNewLoginPassword(rawPassword: string): string | null {
+  const clean = rawPassword.trim();
+  if (!clean) return null; // Empty means clear / unset password
+  if (clean.length < MIN_USER_PASSWORD_LENGTH) {
+    return `パスワードは ${MIN_USER_PASSWORD_LENGTH}文字以上で入力してください`;
+  }
+  if (clean.length > MAX_USER_PASSWORD_LENGTH) {
+    return `パスワードは ${MAX_USER_PASSWORD_LENGTH}文字以内で入力してください`;
+  }
+  return null;
 }
 
 export interface VipPreferences {

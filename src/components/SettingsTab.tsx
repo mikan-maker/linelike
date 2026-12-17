@@ -29,7 +29,9 @@ import {
 import { usePWAInstall } from '../hooks/usePWAInstall';
 import {
   compressAvatarImage,
+  fetchUserHasLoginPassword,
   saveUserPushSubscription,
+  setUserLoginPassword,
   syncUserProfileToCloud,
 } from '../services/chatService';
 import { migrateLegacyFirebaseToSupabase } from '../services/firebaseMigrationService';
@@ -38,10 +40,12 @@ import {
   loadRecentAccounts,
   MAX_NICKNAME_LENGTH,
   MAX_STATUS_LENGTH,
+  MAX_USER_PASSWORD_LENGTH,
   OWNER_STYLES,
   removeRecentAccount,
   sanitizeOwnerTitle,
   STATUS_MESSAGE_PRESETS,
+  validateNewLoginPassword,
   type ChatBubbleDensity,
   type ChatFontSize,
   type ChatPreferences,
@@ -75,8 +79,8 @@ interface SettingsTabProps {
   ownerPrefs: OwnerPreferences;
   vipPrefs: VipPreferences;
   onUpdateProfile: (next: ChatUserProfile) => Promise<void>;
-  onRestoreAccount: (transferId: string) => Promise<void>;
-  onCreateNewAccount: (nickname: string) => Promise<void>;
+  onRestoreAccount: (transferId: string, password?: string) => Promise<void>;
+  onCreateNewAccount: (nickname: string, initialPassword?: string) => Promise<void>;
   onToggleStealth: () => void;
   onUpdatePreferences: (next: ChatPreferences) => void;
   onUnlockOwner: (password: string) => Promise<boolean>;
@@ -119,13 +123,28 @@ export function SettingsTab({
   const [isSaving, setIsSaving] = useState(false);
 
   const [transferInput, setTransferInput] = useState('');
+  const [transferPassword, setTransferPassword] = useState('');
+  const [showTransferPassword, setShowTransferPassword] = useState(false);
   const [isRestoring, setIsRestoring] = useState(false);
   const [isSwitchModalOpen, setIsSwitchModalOpen] = useState(false);
+  const [switchModalError, setSwitchModalError] = useState('');
   const [newAccountName, setNewAccountName] = useState('');
+  const [newAccountPassword, setNewAccountPassword] = useState('');
+  const [showNewAccountPassword, setShowNewAccountPassword] = useState(false);
   const [isCreatingNew, setIsCreatingNew] = useState(false);
   const [recentAccounts, setRecentAccounts] = useState<RecentAccount[]>(() =>
     loadRecentAccounts()
   );
+
+  // Account login password management
+  const [hasLoginPassword, setHasLoginPassword] = useState(false);
+  const [isPasswordStatusLoaded, setIsPasswordStatusLoaded] = useState(false);
+  const [isPasswordPanelOpen, setIsPasswordPanelOpen] = useState(false);
+  const [currentPasswordDraft, setCurrentPasswordDraft] = useState('');
+  const [newPasswordDraft, setNewPasswordDraft] = useState('');
+  const [showPasswordDraft, setShowPasswordDraft] = useState(false);
+  const [isSavingPassword, setIsSavingPassword] = useState(false);
+  const [passwordFeedback, setPasswordFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const [copiedId, setCopiedId] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -162,6 +181,21 @@ export function SettingsTab({
 
   useEffect(() => {
     void refreshDiagnostics();
+    let cancelled = false;
+    setIsPasswordStatusLoaded(false);
+    void fetchUserHasLoginPassword(profile.userId)
+      .then((hasPw) => {
+        if (!cancelled) {
+          setHasLoginPassword(hasPw);
+          setIsPasswordStatusLoaded(true);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setIsPasswordStatusLoaded(true);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [profile.userId]);
 
   const handleRequestNotifications = async () => {
@@ -395,25 +429,30 @@ export function SettingsTab({
     }
   };
 
-  const handleRestoreById = async (targetId: string) => {
+  const handleRestoreById = async (targetId: string, passwordOverride?: string) => {
     const clean = targetId.trim();
     if (!clean) {
-      setFeedback({ type: 'err', text: 'アカウントID（引き継ぎコード）を入力してください' });
+      const msg = 'アカウントID（u_...）を入力してください';
+      setSwitchModalError(msg);
+      setFeedback({ type: 'err', text: msg });
       return;
     }
+    const pw = passwordOverride !== undefined ? passwordOverride : transferPassword;
     setIsRestoring(true);
     setFeedback(null);
+    setSwitchModalError('');
     try {
-      await onRestoreAccount(clean);
+      await onRestoreAccount(clean, pw);
       setTransferInput('');
+      setTransferPassword('');
       setIsSwitchModalOpen(false);
       setRecentAccounts(loadRecentAccounts());
       setFeedback({ type: 'ok', text: 'アカウントを切り替え・同期しました' });
     } catch (err) {
-      setFeedback({
-        type: 'err',
-        text: err instanceof Error ? err.message : '復元に失敗しました',
-      });
+      const msg = err instanceof Error ? err.message : '復元に失敗しました';
+      setTransferInput(clean);
+      setSwitchModalError(msg);
+      setFeedback({ type: 'err', text: msg });
     } finally {
       setIsRestoring(false);
     }
@@ -423,23 +462,76 @@ export function SettingsTab({
     e.preventDefault();
     const clean = newAccountName.trim();
     if (!clean) {
-      setFeedback({ type: 'err', text: '新しいアカウントの表示名を入力してください' });
+      const msg = '新しいアカウントの表示名を入力してください';
+      setSwitchModalError(msg);
+      setFeedback({ type: 'err', text: msg });
       return;
+    }
+    const cleanPw = newAccountPassword.trim();
+    if (cleanPw) {
+      const pwErr = validateNewLoginPassword(cleanPw);
+      if (pwErr) {
+        setSwitchModalError(pwErr);
+        setFeedback({ type: 'err', text: pwErr });
+        return;
+      }
     }
     setIsCreatingNew(true);
     setFeedback(null);
+    setSwitchModalError('');
     try {
-      await onCreateNewAccount(clean);
+      await onCreateNewAccount(clean, cleanPw || undefined);
       setNewAccountName('');
+      setNewAccountPassword('');
       setIsSwitchModalOpen(false);
       setRecentAccounts(loadRecentAccounts());
     } catch (err) {
-      setFeedback({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'アカウント作成に失敗しました',
-      });
+      const msg = err instanceof Error ? err.message : 'アカウント作成に失敗しました';
+      setSwitchModalError(msg);
+      setFeedback({ type: 'err', text: msg });
     } finally {
       setIsCreatingNew(false);
+    }
+  };
+
+  const handleSaveAccountPassword = async (clearPassword = false) => {
+    setPasswordFeedback(null);
+    const nextPw = clearPassword ? '' : newPasswordDraft.trim();
+    if (!clearPassword && !nextPw) {
+      setPasswordFeedback({ type: 'err', text: '新しいパスワード（4文字以上）を入力してください' });
+      return;
+    }
+    if (!clearPassword) {
+      const errMsg = validateNewLoginPassword(nextPw);
+      if (errMsg) {
+        setPasswordFeedback({ type: 'err', text: errMsg });
+        return;
+      }
+    }
+    setIsSavingPassword(true);
+    try {
+      const res = await setUserLoginPassword({
+        userId: profile.userId,
+        nickname: profile.nickname,
+        currentPassword: currentPasswordDraft,
+        newPassword: nextPw,
+      });
+      setHasLoginPassword(res.hasPassword);
+      setCurrentPasswordDraft('');
+      setNewPasswordDraft('');
+      setPasswordFeedback({
+        type: 'ok',
+        text: res.hasPassword
+          ? 'ログインパスワードを設定しました（次回からu_ID＋パスワードでログインします）'
+          : 'ログインパスワードを解除しました（u_IDのみでログインできます）',
+      });
+    } catch (err) {
+      setPasswordFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'パスワードの更新に失敗しました',
+      });
+    } finally {
+      setIsSavingPassword(false);
     }
   };
 
@@ -1054,6 +1146,41 @@ export function SettingsTab({
                   <Sparkles className="w-4 h-4" aria-hidden="true" />
                 </div>
                 <div className="min-w-0">
+                  <p className="text-xs font-semibold text-slate-900">スタンプ連打モード</p>
+                  <p className="text-[11px] text-slate-500">
+                    送信後もスタンプパネルを開いたまま連続送信
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={preferences.stickerBurstMode}
+                aria-label="スタンプ連打モードの切り替え"
+                onClick={() =>
+                  onUpdatePreferences({
+                    ...preferences,
+                    stickerBurstMode: !preferences.stickerBurstMode,
+                  })
+                }
+                className={`w-11 h-6 rounded-full p-0.5 transition-colors cursor-pointer shrink-0 ${
+                  preferences.stickerBurstMode ? 'bg-[#06C755]' : 'bg-slate-300'
+                }`}
+              >
+                <span
+                  className={`block w-5 h-5 rounded-full bg-white shadow-xs transition-transform ${
+                    preferences.stickerBurstMode ? 'translate-x-5' : 'translate-x-0'
+                  }`}
+                />
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-8 h-8 rounded-lg bg-slate-100 flex items-center justify-center text-slate-600 shrink-0">
+                  <Sparkles className="w-4 h-4" aria-hidden="true" />
+                </div>
+                <div className="min-w-0">
                   <p className="text-xs font-semibold text-slate-900">スタンプ入力サジェスト</p>
                   <p className="text-[11px] text-slate-500">
                     入力文字に合わせてスタンプ候補を表示
@@ -1156,14 +1283,143 @@ export function SettingsTab({
             </button>
           </div>
 
+          {/* Login Password Configuration (Optional protection for u_ID) */}
+          <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <Lock className="w-4 h-4 text-[#52709E] shrink-0" aria-hidden="true" />
+                <div className="min-w-0">
+                  <p className="text-xs font-bold text-slate-900">ログインパスワード</p>
+                  <p className="text-[11px] text-slate-500">
+                    {!isPasswordStatusLoaded
+                      ? '状態を確認中...'
+                      : hasLoginPassword
+                        ? '設定済み（u_ID＋パスワードでログイン）'
+                        : '未設定（u_IDのみでログインできます）'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsPasswordPanelOpen((v) => !v);
+                  setPasswordFeedback(null);
+                }}
+                data-testid="toggle-password-settings-btn"
+                className="min-h-[34px] px-3 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-xs font-semibold text-slate-700 shrink-0 cursor-pointer whitespace-nowrap"
+              >
+                {isPasswordPanelOpen ? '閉じる' : hasLoginPassword ? '変更・解除' : '設定する'}
+              </button>
+            </div>
+
+            {isPasswordPanelOpen && (
+              <div className="pt-2 border-t border-slate-200 space-y-2.5">
+                {hasLoginPassword && (
+                  <div>
+                    <label
+                      htmlFor="current-login-password-input"
+                      className="block text-[11px] font-semibold text-slate-600 mb-1"
+                    >
+                      現在のパスワード
+                    </label>
+                    <input
+                      id="current-login-password-input"
+                      data-testid="current-login-password-input"
+                      type={showPasswordDraft ? 'text' : 'password'}
+                      value={currentPasswordDraft}
+                      onChange={(e) => setCurrentPasswordDraft(e.target.value)}
+                      maxLength={MAX_USER_PASSWORD_LENGTH}
+                      autoComplete="current-password"
+                      placeholder="現在のパスワードを入力"
+                      className="w-full min-h-[38px] rounded-xl border border-slate-300 bg-white px-3 text-sm text-slate-900 focus:border-[#06C755] focus:outline-none"
+                    />
+                  </div>
+                )}
+
+                <div>
+                  <label
+                    htmlFor="new-login-password-input"
+                    className="block text-[11px] font-semibold text-slate-600 mb-1"
+                  >
+                    新しいパスワード（4文字以上）
+                  </label>
+                  <div className="relative">
+                    <input
+                      id="new-login-password-input"
+                      data-testid="new-login-password-input"
+                      type={showPasswordDraft ? 'text' : 'password'}
+                      value={newPasswordDraft}
+                      onChange={(e) => setNewPasswordDraft(e.target.value)}
+                      maxLength={MAX_USER_PASSWORD_LENGTH}
+                      autoComplete="new-password"
+                      placeholder="4〜64文字のパスワード"
+                      className="w-full min-h-[38px] rounded-xl border border-slate-300 bg-white pl-3 pr-10 text-sm text-slate-900 focus:border-[#06C755] focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPasswordDraft((v) => !v)}
+                      aria-label={showPasswordDraft ? 'パスワードを隠す' : 'パスワードを表示'}
+                      className="absolute right-1 top-1/2 -translate-y-1/2 w-8 h-8 rounded-lg flex items-center justify-center text-slate-400 hover:text-slate-700 cursor-pointer"
+                    >
+                      {showPasswordDraft ? (
+                        <EyeOff className="w-4 h-4" aria-hidden="true" />
+                      ) : (
+                        <Eye className="w-4 h-4" aria-hidden="true" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                {passwordFeedback && (
+                  <p
+                    role={passwordFeedback.type === 'err' ? 'alert' : 'status'}
+                    className={`text-[11px] font-medium px-2.5 py-2 rounded-lg ${
+                      passwordFeedback.type === 'err'
+                        ? 'bg-red-50 text-red-700'
+                        : 'bg-emerald-50 text-emerald-700'
+                    }`}
+                  >
+                    {passwordFeedback.text}
+                  </p>
+                )}
+
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    disabled={isSavingPassword}
+                    onClick={() => void handleSaveAccountPassword(false)}
+                    data-testid="save-login-password-btn"
+                    className="flex-1 min-h-[38px] px-3 rounded-xl bg-[#06C755] hover:bg-[#05b34c] disabled:opacity-50 text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
+                  >
+                    {isSavingPassword ? '保存中...' : hasLoginPassword ? 'パスワードを変更' : 'パスワードを設定'}
+                  </button>
+                  {hasLoginPassword && (
+                    <button
+                      type="button"
+                      disabled={isSavingPassword}
+                      onClick={() => void handleSaveAccountPassword(true)}
+                      data-testid="clear-login-password-btn"
+                      className="min-h-[38px] px-3 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 disabled:opacity-50 text-rose-700 text-xs font-semibold cursor-pointer whitespace-nowrap"
+                    >
+                      解除（IDのみに戻す）
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+
           <button
             type="button"
-            onClick={() => setIsSwitchModalOpen((prev) => !prev)}
+            onClick={() => {
+              setIsSwitchModalOpen((prev) => !prev);
+              setSwitchModalError('');
+            }}
             aria-expanded={isSwitchModalOpen}
             className="w-full min-h-[44px] px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold flex items-center justify-center gap-2 cursor-pointer transition-colors"
           >
             <LogIn className="w-4 h-4" aria-hidden="true" />
-            <span>別のアカウントでログイン（再ログイン）</span>
+            <span>別のアカウントでログイン（u_ID）</span>
           </button>
 
           {isSwitchModalOpen && (
@@ -1229,36 +1485,74 @@ export function SettingsTab({
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
-                  void handleRestoreById(transferInput);
+                  void handleRestoreById(transferInput, transferPassword);
                 }}
                 className="space-y-2"
               >
                 <label htmlFor="settings-transfer-input" className="block text-[11px] font-semibold text-slate-600">
-                  アカウントID（引き継ぎコード）を入力して再ログイン
+                  u_IDとパスワードを入力してログイン（パスワード未設定は空欄でOK）
                 </label>
+                <input
+                  id="settings-transfer-input"
+                  data-testid="settings-transfer-input"
+                  type="text"
+                  value={transferInput}
+                  onChange={(e) => {
+                    setTransferInput(e.target.value);
+                    if (switchModalError) setSwitchModalError('');
+                  }}
+                  placeholder="u_..."
+                  className="w-full min-h-[40px] rounded-xl border border-slate-300 bg-white px-3 text-sm text-slate-900 focus:border-[#06C755] focus:outline-none"
+                />
                 <div className="flex gap-2">
-                  <input
-                    id="settings-transfer-input"
-                    type="text"
-                    value={transferInput}
-                    onChange={(e) => setTransferInput(e.target.value)}
-                    placeholder="u_..."
-                    className="flex-1 min-w-0 min-h-[40px] rounded-xl border border-slate-300 bg-white px-3 text-sm text-slate-900 focus:border-[#06C755] focus:outline-none"
-                  />
+                  <div className="relative flex-1 min-w-0">
+                    <input
+                      id="settings-transfer-password-input"
+                      data-testid="settings-transfer-password-input"
+                      type={showTransferPassword ? 'text' : 'password'}
+                      value={transferPassword}
+                      onChange={(e) => {
+                        setTransferPassword(e.target.value);
+                        if (switchModalError) setSwitchModalError('');
+                      }}
+                      maxLength={MAX_USER_PASSWORD_LENGTH}
+                      autoComplete="current-password"
+                      placeholder="パスワード（未設定なら空欄）"
+                      className="w-full min-h-[40px] rounded-xl border border-slate-300 bg-white pl-3 pr-9 text-sm text-slate-900 focus:border-[#06C755] focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowTransferPassword((v) => !v)}
+                      aria-label={showTransferPassword ? 'パスワードを隠す' : 'パスワードを表示'}
+                      className="absolute right-1 top-1/2 -translate-y-1/2 w-8 h-8 rounded-lg flex items-center justify-center text-slate-400 hover:text-slate-700 cursor-pointer"
+                    >
+                      {showTransferPassword ? (
+                        <EyeOff className="w-4 h-4" aria-hidden="true" />
+                      ) : (
+                        <Eye className="w-4 h-4" aria-hidden="true" />
+                      )}
+                    </button>
+                  </div>
                   <button
                     type="submit"
                     disabled={isRestoring}
-                    className="min-h-[40px] px-3 rounded-xl bg-[#06C755] hover:bg-[#05b34c] disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1 shrink-0 cursor-pointer"
+                    data-testid="settings-transfer-submit-btn"
+                    className="min-h-[40px] px-3.5 rounded-xl bg-[#06C755] hover:bg-[#05b34c] disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1 shrink-0 cursor-pointer whitespace-nowrap"
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${isRestoring ? 'animate-spin' : ''}`} aria-hidden="true" />
                     <span>{isRestoring ? '切替中' : 'ログイン'}</span>
                   </button>
                 </div>
+                {switchModalError && (
+                  <p role="alert" className="text-[11px] font-medium text-red-600 bg-red-50 px-2.5 py-1.5 rounded-lg">
+                    {switchModalError}
+                  </p>
+                )}
               </form>
 
               <form
                 onSubmit={(e) => void handleCreateAnotherAccount(e)}
-                className="pt-2 border-t border-slate-200 space-y-2"
+                className="pt-2.5 border-t border-slate-200 space-y-2"
               >
                 <label htmlFor="settings-new-account" className="block text-[11px] font-semibold text-slate-600">
                   別の新規アカウントを作成（現在のIDは履歴に残ります）
@@ -1276,10 +1570,34 @@ export function SettingsTab({
                   <button
                     type="submit"
                     disabled={isCreatingNew}
-                    className="min-h-[40px] px-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-50 text-slate-800 text-xs font-semibold flex items-center gap-1 shrink-0 cursor-pointer"
+                    className="min-h-[40px] px-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-50 text-slate-800 text-xs font-semibold flex items-center gap-1 shrink-0 cursor-pointer whitespace-nowrap"
                   >
                     <UserPlus className="w-3.5 h-3.5" aria-hidden="true" />
                     <span>作成</span>
+                  </button>
+                </div>
+                <div className="relative">
+                  <input
+                    type={showNewAccountPassword ? 'text' : 'password'}
+                    value={newAccountPassword}
+                    onChange={(e) => setNewAccountPassword(e.target.value)}
+                    maxLength={MAX_USER_PASSWORD_LENGTH}
+                    autoComplete="new-password"
+                    placeholder="ログインパスワード（任意・4文字以上）"
+                    aria-label="新規アカウントのログインパスワード（任意）"
+                    className="w-full min-h-[38px] rounded-xl border border-slate-300 bg-white pl-3 pr-9 text-xs text-slate-900 focus:border-[#06C755] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowNewAccountPassword((v) => !v)}
+                    aria-label={showNewAccountPassword ? 'パスワードを隠す' : 'パスワードを表示'}
+                    className="absolute right-1 top-1/2 -translate-y-1/2 w-8 h-8 rounded-lg flex items-center justify-center text-slate-400 hover:text-slate-700 cursor-pointer"
+                  >
+                    {showNewAccountPassword ? (
+                      <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
+                    ) : (
+                      <Eye className="w-3.5 h-3.5" aria-hidden="true" />
+                    )}
                   </button>
                 </div>
               </form>
